@@ -1,0 +1,89 @@
+use super::*;
+
+/// Placement in the reversed visual timeline, not storage order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrackPlacement {
+    Above,
+    Below,
+}
+
+impl Studio {
+    /// Insert next to the current stable anchor ID, independently of selection.
+    pub fn insert_track_relative(
+        &mut self,
+        anchor: &str,
+        kind: TrackKind,
+        placement: TrackPlacement,
+    ) {
+        let Some(anchor_index) = self
+            .project
+            .tracks
+            .iter()
+            .position(|track| track.id == anchor)
+        else {
+            self.status = format!(
+                "Error: {}",
+                timeline::Error::NotFound(format!("track {anchor}"))
+            );
+            return;
+        };
+        // Timeline rows are displayed in reverse storage order.
+        let index = anchor_index + usize::from(placement == TrackPlacement::Above);
+        let id = self.allocate("track");
+        let n = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == kind)
+            .count()
+            + 1;
+        let track = Track::new(
+            id.clone(),
+            format!("{}{n}", if kind == TrackKind::Video { "V" } else { "A" }),
+            kind,
+        );
+        let before = self.revision;
+        self.edit(Edit::AddTrack { track, index });
+        if self.revision != before {
+            self.selected_track = id;
+            self.selected = None;
+            self.extra = None;
+        }
+    }
+
+    /// Remove timeline contents atomically; assets and source files are retained.
+    pub fn remove_track_with_contents(&mut self, track: &str) {
+        self.edit(Edit::RemoveTrackWithContents {
+            track: track.into(),
+        });
+    }
+}
+
+impl Studio {
+    pub fn can_detach_audio(&self) -> bool {
+        !self.saving
+            && self
+                .selected_clip()
+                .is_some_and(|c| self.project.can_detach_audio(&c.id))
+    }
+
+    pub fn detach_audio(&mut self) {
+        if !self.can_detach_audio() {
+            self.status = "Error: select unlocked video with attached audio".into();
+            return;
+        }
+        let clip = self.selected_clip().unwrap().id.clone();
+        let track = self.allocate("track");
+        let audio = self.allocate("clip");
+        let before = self.revision;
+        self.edit(Edit::DetachAudio {
+            clip,
+            track_id: track.clone(),
+            audio_id: audio.clone(),
+        });
+        if self.revision != before {
+            self.selected_track = track.clone();
+            self.select(Some(Selection { track, clip: audio }));
+        }
+    }
+}
