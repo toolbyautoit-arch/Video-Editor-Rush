@@ -56,10 +56,10 @@ impl PointerEditor {
         .expect("actual media source button is rendered")
     }
     fn ruler(&self) -> egui::Rect {
-        let normal = egui::Color32::from_rgb(35, 42, 51);
+        let normal = crate::ui::PANEL;
         let disabled = normal.gamma_multiply(self.ctx.style().visuals.disabled_alpha());
         find_shape(&self.output, &|shape| match shape {
-            egui::Shape::Rect(rect) if rect.fill == normal || rect.fill == disabled => {
+            egui::Shape::Rect(rect) if (rect.fill == normal || rect.fill == disabled) && rect.rect.height() == 27.0 => {
                 Some(rect.rect)
             }
             _ => None,

@@ -73,3 +73,14 @@ pub(super) fn reveal_x(
     };
     target.clamp(0.0, max)
 }
+/// The move canvas grows with the viewport, so only the origin is a hard stop.
+pub(super) fn drag_scroll_x(m: Measurement, pointer_x: f32, dt: f32) -> Option<f32> {
+    let band = 48.0_f32.min(m.viewport.width() * 0.5);
+    if band <= 0.0 || !pointer_x.is_finite() {
+        return None;
+    }
+    let left = ((m.viewport.left() + band - pointer_x) / band).clamp(0.0, 1.0);
+    let right = ((pointer_x - m.viewport.right() + band) / band).clamp(0.0, 1.0);
+    let x = (m.offset.x + (right - left) * 900.0 * dt.clamp(0.0, 0.05)).max(0.0);
+    (x.is_finite() && x != m.offset.x).then_some(x)
+}

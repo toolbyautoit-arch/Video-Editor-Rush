@@ -1,5 +1,9 @@
 //! Session-only export drafts and nonblocking runtime encoder capability presentation.
-use super::{AMBER, DesktopApp, egui};
+use super::{
+    DesktopApp,
+    dialogs::{AMBER, TEAL, primary, section},
+    egui,
+};
 use crate::{
     media::Toolchain,
     render::timeline::{
@@ -192,15 +196,18 @@ impl DesktopApp {
         ui.heading("Export video");
         let mut action = ExportDialogAction::Keep;
         // Reserve a fixed footer: diagnostics and warning text can grow arbitrarily.
-        let body_height = (ui.ctx().content_rect().height() - 120.0).max(100.0);
+        // Keep hit targets stationary while the centered modal measures its scroll content.
+        let body_height = (ui.ctx().content_rect().height() - 136.0).clamp(100.0, 660.0);
         egui::ScrollArea::vertical()
 .id_salt("configured-export-body")
+.auto_shrink([false, false])
+.min_scrolled_height(body_height)
 .max_height(body_height)
 .show(ui, |ui| {
-        ui.label("Full path");
+        section(ui,"Full path");
         ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY));
         ui.small("Absolute path; spaces need no quotes. Existing files are never overwritten.");
-        ui.strong("KEEP SOURCE RESOLUTION (default)");
+        section(ui,"KEEP SOURCE RESOLUTION (default)");
 let selected = match resolution.as_ref() {
 Some(ExportResolution::Project) => "Project resolution (explicit override)".to_owned(),
 Some(ExportResolution::Source(id)) => self.export_source_label(id),
@@ -208,7 +215,7 @@ None => "Choose a named source...".to_owned(),
 };
 ui.add_enabled_ui(stamp == self.studio.gesture_stamp(), |ui| {
 egui::ComboBox::from_id_salt("export-resolution")
-.width(520.0).selected_text(selected).show_ui(ui, |ui| {
+.width(ui.available_width()).truncate().selected_text(selected).show_ui(ui, |ui| {
 for id in candidates {
 ui.selectable_value(resolution, Some(ExportResolution::Source(id.clone())), self.export_source_label(id));
 }
@@ -216,9 +223,10 @@ ui.selectable_value(resolution, Some(ExportResolution::Project), "Project resolu
 });
 });
 match self.export_resolution_profile(resolution, candidates, stamp) {
-Ok(p) => { ui.label(format!("Output: {} x {} | {}/{} fps (current project FPS)", p.width, p.height, p.frame_rate.num, p.frame_rate.den)); }
+Ok(p) => { ui.colored_label(TEAL,format!("Output: {} x {} | {}/{} fps (current project FPS)", p.width, p.height, p.frame_rate.num, p.frame_rate.den)); }
 Err(reason) => { ui.colored_label(AMBER, reason); }
 }
+        section(ui,"FORMAT & ENCODER");
         ui.horizontal_wrapped(|ui| {
             for (label, container, codec) in [
                 ("H.264 / MP4", ExportContainer::Mp4, VideoCodec::H264),
@@ -282,7 +290,7 @@ Err(reason) => { ui.colored_label(AMBER, reason); }
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.export_ui.checking {
                 ui.spinner();
                 ui.label("Checking runtime encoder initialization...");
@@ -312,7 +320,7 @@ for (codec,backend,available,detail) in &self.export_ui.checked {
 ui.small(format!("{codec:?} / {backend:?}: {} — {detail}",if *available {"initialized"} else {"unavailable"}));
 }
 });
-        ui.separator();
+        section(ui,"QUALITY & AUDIO");
         if settings.video_codec == VideoCodec::Ffv1 {
             ui.label("Lossless rendered master: Matroska / FFV1 / CPU, PCM audio.");
             ui.small("Preserves the rendered compositor output, not the original source. Not source-identical; no HDR/10-bit or original metadata preservation promise.");
@@ -345,6 +353,7 @@ EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encode
                 egui::Slider::new(&mut settings.audio_bitrate_kbps, 32..=512).text("Audio kb/s"),
             );
         }
+        section(ui,"PROJECT REFERENCE");
         let p = &self.studio.project.profile;
         ui.label(format!(
             "Current project: {} × {} · {}/{} fps · stereo 48 kHz",
@@ -386,10 +395,7 @@ EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encode
             if ui.button("Cancel").clicked() {
                 action = ExportDialogAction::Close;
             }
-            if ui
-                .add_enabled(enabled, egui::Button::new("Export video"))
-                .clicked()
-            {
+            if ui.add_enabled(enabled, primary("Export video")).clicked() {
                 // Revalidate at activation; never substitute Project.
                 if self
                     .export_resolution_profile(resolution, candidates, stamp)
@@ -413,8 +419,7 @@ EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encode
         action
     }
     pub(super) fn source_profile_controls(&mut self, ui: &mut egui::Ui) -> bool {
-        ui.separator();
-        ui.strong("Match source reference");
+        section(ui, "Match source reference");
         ui.small("Choose an identified reference. Other sources may resize/frame-convert; one profile cannot match mixed media. Source metadata does not promise VFR, orientation/SAR or HDR preservation.");
         let timeline = self
             .studio

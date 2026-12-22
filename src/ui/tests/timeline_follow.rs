@@ -52,7 +52,7 @@ impl View {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(35, 42, 51) => {
+                egui::Shape::Rect(r) if r.fill == crate::ui::PANEL && r.rect.height() == 27.0 => {
                     Some(r.rect)
                 }
                 _ => None,
@@ -548,4 +548,69 @@ fn review_different_caption_capture_blocks_header_edits() {
     v.app.timeline.caption_capture = true;
     v.click(pos);
     assert_eq!(v.app.studio.project, before);
+}
+#[test]
+fn stationary_clip_drag_extends_short_timeline_and_commits_last_preview() {
+    let mut v = View::new();
+    v.app = crate::ui::tests::populated();
+    v.app.timeline.zoom = 1.0;
+    v.app.timeline.snapping = false;
+    v.frame(vec![]);
+    v.frame(vec![]);
+    let before = v.app.studio.project.clone();
+    let row = before
+        .tracks
+        .iter()
+        .rev()
+        .position(|t| t.id == "track-1")
+        .unwrap();
+    let press = egui::pos2(
+        v.ruler().left() + 70.0,
+        v.ruler().bottom() + (row as f32 + 0.5) * ROW,
+    );
+    let viewport = v.app.timeline.follow.measured.unwrap().viewport;
+    let edge = egui::pos2(viewport.right() - 5.0, press.y);
+    v.frame(vec![egui::Event::PointerMoved(press), button(press, true)]);
+    v.frame(vec![egui::Event::PointerMoved(edge)]);
+    for _ in 0..120 {
+        v.frame(vec![]);
+    }
+    assert!(v.offset().x > viewport.width());
+    assert!(v.repaint_delay().is_zero());
+    assert_eq!(v.app.studio.project, before);
+    let right = v.offset().x;
+    let left = egui::pos2(viewport.left() + 5.0, press.y);
+    v.frame(vec![egui::Event::PointerMoved(left)]);
+    for _ in 0..5 {
+        v.frame(vec![]);
+    }
+    assert!(v.offset().x < right);
+    v.frame(vec![egui::Event::PointerMoved(edge)]);
+    let offset = v.offset();
+    let preview = v.app.timeline.drag.as_ref().unwrap().delta + 30;
+    assert!(preview > 1000);
+    v.frame(vec![button(edge, false)]);
+    assert!(v.app.timeline.drag.is_none());
+    assert_eq!(v.offset(), offset);
+    assert_eq!(
+        v.app.studio.project.find_clip("test-clip").unwrap().1.start,
+        Frame(preview)
+    );
+    for _ in 0..10 {
+        v.frame(vec![]);
+    }
+    assert_eq!(v.offset(), offset);
+    v.app.studio.undo();
+    assert_eq!(v.app.studio.project, before);
+}
+#[test]
+fn drag_edge_scroll_stops_at_origin_and_away_from_edges() {
+    let m = View::new().app.timeline.follow.measured.unwrap();
+    assert_eq!(follow::drag_scroll_x(m, m.viewport.left(), 0.02), None);
+    assert_eq!(follow::drag_scroll_x(m, m.viewport.center().x, 0.02), None);
+    let right = m.viewport.right();
+    let near = follow::drag_scroll_x(m, right - 20.0, 0.02).unwrap();
+    let far = follow::drag_scroll_x(m, right, 0.02).unwrap();
+    assert!(far > near);
+    assert!(near > 0.0);
 }

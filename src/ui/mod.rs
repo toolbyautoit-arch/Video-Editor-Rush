@@ -24,11 +24,14 @@ use dialogs::Dialog;
 use eframe::egui::{self, Color32};
 use std::{path::PathBuf, time::Duration};
 
-const TEAL: Color32 = Color32::from_rgb(88, 196, 181);
-const AMBER: Color32 = Color32::from_rgb(232, 187, 111);
-const MUTED: Color32 = Color32::from_rgb(157, 171, 185);
-const PANEL: Color32 = Color32::from_rgb(28, 36, 45);
-
+const TEAL: Color32 = Color32::from_rgb(88, 223, 205);
+const AMBER: Color32 = Color32::from_rgb(255, 186, 105);
+const MUTED: Color32 = Color32::from_rgb(164, 174, 193);
+const PANEL: Color32 = Color32::from_rgb(27, 30, 38);
+const CHROME: Color32 = Color32::from_rgb(19, 21, 28);
+const EDGE: Color32 = Color32::from_rgb(53, 58, 72);
+const SURFACE: Color32 = Color32::from_rgb(37, 41, 52);
+const TEXT: Color32 = Color32::from_rgb(228, 232, 243);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     Properties,
@@ -144,54 +147,63 @@ impl DesktopApp {
         }
         let mut style = (*ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = PANEL;
-        style.visuals.window_fill = Color32::from_rgb(34, 43, 54);
-        style.visuals.extreme_bg_color = Color32::from_rgb(18, 24, 31);
-        style.visuals.faint_bg_color = Color32::from_rgb(25, 33, 42);
-        style.visuals.code_bg_color = Color32::from_rgb(23, 30, 38);
-        style.visuals.selection.bg_fill = Color32::from_rgb(34, 91, 88);
-        style.visuals.selection.stroke =
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(156, 236, 224));
-        style.visuals.hyperlink_color = TEAL;
-        style.visuals.warn_fg_color = AMBER;
-        style.visuals.error_fg_color = Color32::from_rgb(238, 121, 116);
-        style.visuals.window_corner_radius = egui::CornerRadius::same(9);
-        style.visuals.menu_corner_radius = egui::CornerRadius::same(8);
-        let widgets = &mut style.visuals.widgets;
-        for (widget, fill, text) in [
-            (
-                &mut widgets.noninteractive,
-                PANEL,
-                Color32::from_rgb(214, 222, 230),
-            ),
+        let visuals = &mut style.visuals;
+        visuals.panel_fill = PANEL;
+        visuals.window_fill = SURFACE;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, EDGE);
+        visuals.extreme_bg_color = Color32::from_rgb(13, 15, 20);
+        visuals.faint_bg_color = Color32::from_rgb(32, 35, 44);
+        visuals.code_bg_color = CHROME;
+        visuals.selection.bg_fill = Color32::from_rgb(32, 82, 83);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, TEAL);
+        visuals.hyperlink_color = TEAL;
+        visuals.warn_fg_color = AMBER;
+        visuals.error_fg_color = Color32::from_rgb(255, 126, 137);
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        visuals.menu_corner_radius = egui::CornerRadius::same(7);
+        let widgets = &mut visuals.widgets;
+        for (widget, fill, border, text) in [
+            (&mut widgets.noninteractive, PANEL, EDGE, TEXT),
             (
                 &mut widgets.inactive,
-                Color32::from_rgb(39, 50, 62),
-                Color32::from_rgb(218, 227, 235),
+                Color32::from_rgb(44, 49, 61),
+                EDGE,
+                TEXT,
             ),
             (
                 &mut widgets.hovered,
-                Color32::from_rgb(49, 67, 79),
+                Color32::from_rgb(55, 62, 77),
+                Color32::from_rgb(91, 106, 124),
                 Color32::WHITE,
             ),
             (
                 &mut widgets.active,
-                Color32::from_rgb(38, 103, 98),
+                Color32::from_rgb(33, 88, 87),
+                TEAL,
                 Color32::WHITE,
             ),
             (
                 &mut widgets.open,
-                Color32::from_rgb(42, 57, 69),
-                Color32::from_rgb(232, 238, 243),
+                Color32::from_rgb(35, 61, 66),
+                Color32::from_rgb(53, 106, 105),
+                TEAL,
             ),
         ] {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
+            widget.bg_stroke = egui::Stroke::new(1.0_f32, border);
             widget.fg_stroke = egui::Stroke::new(1.0_f32, text);
-            widget.corner_radius = egui::CornerRadius::same(6);
+            widget.corner_radius = egui::CornerRadius::same(5);
+            widget.expansion = 0.0;
         }
-        widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, TEAL);
-        widgets.active.bg_stroke = widgets.hovered.bg_stroke;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(17.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+        style.spacing.menu_margin = egui::Margin::same(6);
+        style.spacing.window_margin = egui::Margin::same(12);
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(6.0, 3.0);
         style.spacing.indent = 16.0;

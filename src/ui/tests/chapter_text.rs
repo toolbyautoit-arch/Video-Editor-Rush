@@ -598,7 +598,7 @@ fn actual_taken_text_button_and_detached_submit_preserve_occupied_owners() {
 fn ruler(e: &Editor) -> egui::Rect {
     fn find(shape: &egui::Shape) -> Option<egui::Rect> {
         match shape {
-            egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(35, 42, 51) => Some(r.rect),
+            egui::Shape::Rect(r) if r.fill == crate::ui::PANEL && r.rect.height() == 27.0 => Some(r.rect),
             egui::Shape::Vec(v) => v.iter().find_map(find),
             _ => None,
         }

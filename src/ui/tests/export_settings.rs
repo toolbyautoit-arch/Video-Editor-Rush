@@ -492,9 +492,9 @@ impl TimelineShell {
         }
     }
     fn ruler(&self) -> (egui::Rect, egui::Rect) {
-        let color = self.timeline_paint_color(egui::Color32::from_rgb(35, 42, 51));
+        let color = self.timeline_paint_color(crate::ui::PANEL);
         let (egui::Shape::Rect(rect), clip) =
-            self.shape(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == color))
+            self.shape(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == color && rect.rect.height() == 27.0))
         else {
             unreachable!()
         };

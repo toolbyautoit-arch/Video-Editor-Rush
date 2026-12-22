@@ -70,9 +70,11 @@ pub(super) fn build(
     )];
     let mut index = 0;
     let mut layer = 0;
-    let mut seeks = Vec::new();
+    let mut slot = 0;
     for track in &plan.project.tracks {
         for clip in &track.clips {
+            let original = slot;
+            slot += 1;
             let asset = &plan.project.assets[&clip.asset_id];
             let clip_end = clip
                 .end()
@@ -102,7 +104,11 @@ pub(super) fn build(
                         "[{index}:{}]fps={fps}:start_time=0,{tail}",
                         v.stream_index
                     ));
-                    seeks.push((index, seconds));
+                    args.extend([
+                        OsString::from("-ss"),
+                        seconds.to_string().into(),
+                        "-noaccurate_seek".into(),
+                    ]);
                     skipped = offset;
                 } else {
                     parts.push(graph::mapped_video(index, v.stream_index, clip, rate)?);
@@ -136,10 +142,9 @@ pub(super) fn build(
                 };
                 parts.push(format!("[base{layer}][placed{index}]overlay=x='(main_w-overlay_w)/2+({x})':y='(main_h-overlay_h)/2+({y})':eval=frame:eof_action=pass:repeatlast=0:format=auto:enable='gte(round(t*({fps})),{begin})*lt(round(t*({fps})),{finish})'[base{}]",layer+1));
                 layer += 1;
+                plan.append_input(args, original);
+                index += 1;
             }
-            // Keep original input indices, including hidden/audio/inactive clips.
-            // Unreferenced streams are not mapped (no nullsink demanding prefixes).
-            index += 1;
         }
     }
     let output = subtitles::append(&mut parts, &format!("base{layer}"), &plan.captions, start);
@@ -151,27 +156,6 @@ pub(super) fn build(
         return Err(RenderError::Invalid(
             "filtergraph exceeds 1MB resource bound".into(),
         ));
-    }
-    if !seeks.is_empty() {
-        let inputs: Vec<_> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, arg)| (arg == "-i").then_some(i))
-            .collect();
-        if inputs.len() != index {
-            return Err(RenderError::Invalid("video input count mismatch".into()));
-        }
-        for (input, seconds) in seeks.into_iter().rev() {
-            let pos = inputs[input];
-            args.splice(
-                pos..pos,
-                [
-                    "-ss".into(),
-                    seconds.to_string().into(),
-                    "-noaccurate_seek".into(),
-                ],
-            );
-        }
     }
     Ok(graph)
 }

@@ -134,7 +134,12 @@ pub(super) fn mapped_video(
     ))
 }
 /// Trim only after mixing so tempo, effect and transition clocks see the entire prefix.
-fn audio_graph(project: &Project, total_samples: i64) -> Result<String, RenderError> {
+fn audio_graph(
+    project: &Project,
+    total_samples: i64,
+    from: Frame,
+    mut input_index: impl FnMut(usize) -> usize,
+) -> Result<String, RenderError> {
     let rate = project.profile.frame_rate;
     let fps = format!("{}/{}", rate.num, rate.den);
     let mut parts = Vec::new();
@@ -146,7 +151,7 @@ fn audio_graph(project: &Project, total_samples: i64) -> Result<String, RenderEr
     let mut input = 0_usize;
     for track in &project.tracks {
         for clip in &track.clips {
-            let index = input;
+            let slot = input;
             input += 1;
             let asset = &project.assets[&clip.asset_id];
             let end = clip.end().map_err(invalid)?.0;
@@ -156,10 +161,14 @@ fn audio_graph(project: &Project, total_samples: i64) -> Result<String, RenderEr
                 .ok_or_else(|| invalid("sample arithmetic overflow"))?;
             let e = &clip.effects;
             // Detachment routes audio independently of the effects bypass switch.
-            if !track.muted
+            if end > from.0
+                && !track.muted
                 && !e.audio_muted
                 && let Some(a) = &asset.audio
             {
+                // Each branch is trimmed to its exact length before delay. The unnormalized
+                // mix keeps surviving branches on the original clock.
+                let index = input_index(slot);
                 let mut f = vec![
                     "asetpts=PTS-STARTPTS".into(),
                     "aresample=48000".into(),
@@ -382,7 +391,7 @@ pub(super) fn compile(project: &Project, base: &Path) -> Result<TimelineRenderPl
     parts.push(format!(
         "[{output}]trim=end_frame={total},format=rgba[vout]"
     ));
-    parts.push(audio_graph(project, total_samples)?);
+    parts.push(audio_graph(project, total_samples, Frame(0), |slot| slot)?);
     let graph = parts.join(";");
     if graph.len() > 1_000_000 {
         return Err(invalid("filtergraph exceeds 1MB resource bound"));
@@ -403,7 +412,12 @@ pub(super) fn compile(project: &Project, base: &Path) -> Result<TimelineRenderPl
     })
 }
 pub(super) fn base_args(plan: &TimelineRenderPlan) -> Vec<OsString> {
-    let mut a: Vec<OsString> = [
+    let mut a = common_args();
+    a.extend(plan.input_args());
+    a
+}
+fn common_args() -> Vec<OsString> {
+    [
         "-hide_banner",
         "-v",
         "error",
@@ -413,9 +427,7 @@ pub(super) fn base_args(plan: &TimelineRenderPlan) -> Vec<OsString> {
     ]
     .into_iter()
     .map(Into::into)
-    .collect();
-    a.extend(plan.input_args());
-    a
+    .collect()
 }
 pub(super) fn stream_job(
     plan: &TimelineRenderPlan,
@@ -430,12 +442,23 @@ pub(super) fn stream_job(
             start.0, plan.total_frames
         )));
     }
-    let mut a = base_args(plan);
+    let mut a = common_args();
     let count = plan.total_frames - start.0;
     let windowed = video && super::window::eligible(plan);
     let mut graph = if !video {
         let rate = plan.project.profile.frame_rate;
-        audio_graph(&plan.project, samples(plan.total_frames, rate)?)?
+        let mut next = 0;
+        audio_graph(
+            &plan.project,
+            samples(plan.total_frames, rate)?,
+            start,
+            |slot| {
+                plan.append_input(&mut a, slot);
+                let index = next;
+                next += 1;
+                index
+            },
+        )?
     } else if windowed {
         super::window::build(
             plan,
@@ -444,6 +467,7 @@ pub(super) fn stream_job(
             &mut a,
         )?
     } else {
+        a.extend(plan.input_args());
         plan.filtergraph()
     };
     if windowed {

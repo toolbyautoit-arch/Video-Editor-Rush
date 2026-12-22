@@ -66,7 +66,7 @@ impl Editor {
     fn point(&self, id: &str, header: bool, frame: i64) -> egui::Pos2 {
         let ruler = self
             .find(|s| match s {
-                egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(35, 42, 51) => {
+                egui::Shape::Rect(r) if r.fill == crate::ui::PANEL && r.rect.height() == 27.0 => {
                     Some(r.rect)
                 }
                 _ => None,

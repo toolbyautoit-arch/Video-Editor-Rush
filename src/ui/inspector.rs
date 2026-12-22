@@ -1,4 +1,8 @@
-use super::{DesktopApp, InspectorTab, MUTED, TEAL, egui};
+use super::{
+    DesktopApp, InspectorTab, MUTED,
+    dialogs::{AMBER, PANEL, TEAL, primary, section, studio_controls},
+    egui,
+};
 use crate::timeline::{Edit, Effects, Frame, Interpolation, Keyframe, Property, Rate};
 #[derive(Default)]
 pub(super) struct InspectorState {
@@ -45,7 +49,10 @@ impl InspectorState {
         let mut apply_preset = false;
         ui.horizontal_wrapped(|ui| {
             for preset in [0.5, 1.0, 1.5, 2.0, 4.0] {
-                if ui.button(format!("{preset}x")).clicked() {
+                if ui
+                    .selectable_label(self.speed == preset, format!("{preset}x"))
+                    .clicked()
+                {
                     self.speed = preset;
                     apply_preset = true;
                 }
@@ -54,7 +61,7 @@ impl InspectorState {
         ui.checkbox(&mut self.ripple, "Ripple")
             .on_hover_text("Shift later clips on this track when the clip’s duration changes.");
         let pending = self.pending_speed();
-        let apply = ui.add_enabled(pending.is_some(), egui::Button::new("Apply speed"));
+        let apply = ui.add_enabled(pending.is_some(), primary("Apply speed"));
         if apply.clicked() || apply_preset {
             pending
         } else {
@@ -95,29 +102,46 @@ fn scalar_control(ui: &mut egui::Ui, effects: &mut Effects, index: usize) -> boo
 }
 impl DesktopApp {
     pub(super) fn inspector_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (InspectorTab::Properties, "Properties"),
-                (InspectorTab::Filters, "Filters"),
-                (InspectorTab::Keyframes, "Keyframes"),
-                (InspectorTab::Notes, "Notes"),
-            ] {
-                ui.selectable_value(&mut self.inspector_tab, tab, label);
-            }
-        });
+        ui.painter().rect_filled(ui.max_rect(), 0, PANEL);
+        studio_controls(ui);
+        let columns = if ui.available_width() < 310.0 { 2 } else { 4 };
+        let width = (ui.available_width() + 6.0) / columns as f32 - 6.0;
+        egui::Grid::new("inspector-tabs")
+            .num_columns(columns)
+            .show(ui, |ui| {
+                for (tab, label) in [
+                    (InspectorTab::Properties, "Properties"),
+                    (InspectorTab::Filters, "Filters"),
+                    (InspectorTab::Keyframes, "Keyframes"),
+                    (InspectorTab::Notes, "Notes"),
+                ] {
+                    if ui
+                        .add_sized(
+                            [width.floor(), 24.0],
+                            egui::Button::new(label).selected(self.inspector_tab == tab),
+                        )
+                        .clicked()
+                    {
+                        self.inspector_tab = tab;
+                    }
+                    if columns == 2 && tab == InspectorTab::Filters {
+                        ui.end_row();
+                    }
+                }
+            });
         ui.separator();
         egui::ScrollArea::vertical().id_salt("inspector-scroll").show(ui,|ui| {
             if self.inspector_tab==InspectorTab::Notes {
                 if self.notes_origin!=self.studio.project.notes {self.notes=self.studio.project.notes.clone();self.notes_origin=self.notes.clone();}
-                ui.strong("Project notes");
+                section(ui,"Project notes");
                 ui.add(egui::TextEdit::multiline(&mut self.notes).desired_rows(12).desired_width(f32::INFINITY).hint_text("Edit notes, then apply to record one undoable change."));
-                if ui.add_enabled(self.notes!=self.notes_origin&&!self.studio.saving,egui::Button::new("Apply notes")).clicked(){self.studio.edit(Edit::SetNotes{notes:self.notes.clone()});}
+                if ui.add_enabled(self.notes!=self.notes_origin&&!self.studio.saving,primary("Apply notes")).clicked(){self.studio.edit(Edit::SetNotes{notes:self.notes.clone()});}
                 return;
             }
             if self.transition_inspector(ui) || self.subtitle_inspector(ui) { return; }
-            let Some(clip)=self.studio.selected_clip().cloned() else {ui.colored_label(MUTED,"Select a timeline clip to inspect its properties, filters and keyframes.");return;};
+            let Some(clip)=self.studio.selected_clip().cloned() else {section(ui,"NO SELECTION");ui.colored_label(MUTED,"Select a timeline clip to inspect its properties, filters and keyframes.");return;};
             self.inspector.sync_speed(&clip.id, clip.speed);
-            ui.label(egui::RichText::new(&clip.id).color(TEAL));
+            ui.add(egui::Label::new(egui::RichText::new(&clip.id).strong().color(TEAL)).truncate()).on_hover_text(&clip.id);
             let unlocked=self.selected_effects_unlocked();
             self.incident_controls(ui, &clip.id);
             ui.add_enabled_ui(unlocked,|ui| {
@@ -125,7 +149,7 @@ impl DesktopApp {
                     InspectorTab::Properties=>{
                         ui.small(format!("Start {} f · duration {} f",clip.start.0,clip.duration().map(|f|f.0).unwrap_or(0)));
                         ui.small(format!("Source {}/{} → {}/{}",clip.in_frame.num,clip.in_frame.den,clip.out_frame.num,clip.out_frame.den));
-                        ui.add_enabled_ui(self.selected_unlocked(), |ui| {
+                        section(ui,"PLAYBACK");ui.add_enabled_ui(self.selected_unlocked(), |ui| {
                             if let Some(speed) = self.inspector.speed_ui(ui) {
                                 self.studio.edit(Edit::SetSpeed {
                                     clip: clip.id.clone(),
@@ -134,27 +158,27 @@ impl DesktopApp {
                                 });
                             }
                         });
-                        if ui.add_enabled(self.studio.can_detach_audio(), egui::Button::new("Detach audio")).clicked() {
+                        section(ui,"AUDIO & TRANSITIONS");if ui.add_enabled(self.studio.can_detach_audio(), egui::Button::new("Detach audio")).clicked() {
                             self.studio.detach_audio();
                         }
                         self.crossfade_control(ui);
                         let mut effects=clip.effects.clone();let mut changed=false;
-                        egui::Grid::new("transform-properties").num_columns(3).show(ui,|ui| {for i in 0..6 {changed|=scalar_control(ui,&mut effects,i);}});
+                        section(ui,"TRANSFORM & LEVELS");egui::Grid::new("transform-properties").num_columns(3).show(ui,|ui| {for i in 0..6 {changed|=scalar_control(ui,&mut effects,i);}});
                         if changed {self.studio.set_effects(effects);}
                     }
                     InspectorTab::Filters=>{
                         let mut effects=clip.effects.clone();let mut changed=ui.checkbox(&mut effects.enabled,"Enable clip effects").changed();
-                        egui::Grid::new("color-properties").num_columns(3).show(ui,|ui| {for i in 6..9 {changed|=scalar_control(ui,&mut effects,i);}});
+                        section(ui,"COLOR");egui::Grid::new("color-properties").num_columns(3).show(ui,|ui| {for i in 6..9 {changed|=scalar_control(ui,&mut effects,i);}});
                         changed|=ui.checkbox(&mut effects.grayscale,"Grayscale").changed();changed|=ui.checkbox(&mut effects.sepia,"Sepia").changed();
-                        changed|=ui.add(egui::Slider::new(&mut effects.blur,0..=64).text("Blur px")).changed();
+                        section(ui,"DETAIL");changed|=ui.add(egui::Slider::new(&mut effects.blur,0..=64).text("Blur px")).changed();
                         let mut sharpen=effects.sharpen as f64/1000.0;
                         if ui.add(egui::Slider::new(&mut sharpen,0.0..=5.0).text("Sharpen")).changed(){effects.sharpen=(sharpen*1000.0).round() as i32;changed=true;}
-                        ui.separator();ui.strong("Fades · project frames");
+                        section(ui,"Fades · project frames");
                         let max_in=(effects.length.0-effects.fade_out.0).max(0);let max_out=(effects.length.0-effects.fade_in.0).max(0);
                         changed|=ui.add(egui::Slider::new(&mut effects.fade_in.0,0..=max_in).text("In")).changed();
                         changed|=ui.add(egui::Slider::new(&mut effects.fade_out.0,0..=max_out).text("Out")).changed();
                         ui.collapsing("Crop · source pixels",|ui| {for (label,value) in [("Left",&mut effects.crop.left),("Top",&mut effects.crop.top),("Right",&mut effects.crop.right),("Bottom",&mut effects.crop.bottom)] {ui.horizontal(|ui|{ui.label(label);changed|=ui.add(egui::DragValue::new(value).range(0..=4096)).changed();});}});
-                        ui.small(format!("Effect window: {} f · offset {} f",effects.length.0,effects.offset.0));
+                        section(ui,"EFFECT WINDOW");ui.small(format!("Effect window: {} f · offset {} f",effects.length.0,effects.offset.0));
                         ui.small("Speed and trims preserve this effect clock. Reset creates a neutral window for the current clip.");
                         if ui.button("Reset effects & effect window").clicked() {
                             effects = Effects::neutral(clip.duration().unwrap_or(Frame(1)));
@@ -165,19 +189,19 @@ impl DesktopApp {
                     }
                     InspectorTab::Keyframes=>{
                         let (property,label,unit,min,max)=PROPERTIES[self.inspector.property];
-                        egui::ComboBox::from_id_salt("key-property").selected_text(label).show_ui(ui,|ui|{for (i,(_,label,_,_,_)) in PROPERTIES.iter().enumerate(){ui.selectable_value(&mut self.inspector.property,i,*label);}});
+                        section(ui,"PROPERTY");egui::ComboBox::from_id_salt("key-property").width(ui.available_width()).selected_text(label).show_ui(ui,|ui|{for (i,(_,label,_,_,_)) in PROPERTIES.iter().enumerate(){ui.selectable_value(&mut self.inspector.property,i,*label);}});
                         let local=(self.studio.playhead-clip.start.0).clamp(0,clip.duration().map(|f|f.0).unwrap_or(0));
                         let clock=Frame((clip.effects.offset.0+local).clamp(0,clip.effects.length.0));
                         ui.small(format!("Clip cursor {local} f · effect clock {} f",clock.0));
                         ui.add(egui::DragValue::new(&mut self.inspector.key_value).range(min..=max).prefix("Value ").speed(0.2));
                         ui.checkbox(&mut self.inspector.hold,"Hold interpolation");
-                        if ui.button("Add / replace at cursor").clicked(){
+                        if ui.add(primary("Add / replace at cursor")).clicked(){
                             let mut effects=clip.effects.clone();let keys=&mut effects.scalar_mut(property).keys;
                             keys.retain(|k|k.at!=clock);keys.push(Keyframe{at:clock,value:(self.inspector.key_value*unit).round() as i32,interpolation:if self.inspector.hold{Interpolation::Hold}else{Interpolation::Linear}});keys.sort_by_key(|k|k.at);
                             self.studio.set_effects(effects);
                         }
                         ui.small("Values use the units shown above; interpolation runs in the preserved effect window.");
-                        for key in &clip.effects.scalar(property).keys {
+                        section(ui,"KEYFRAMES");for key in &clip.effects.scalar(property).keys {
                             ui.horizontal(|ui| {
                                 if ui.small_button(format!("{} f",key.at.0)).clicked(){self.seek_ui(clip.start.0+(key.at.0-clip.effects.offset.0));}
                                 ui.label(format!("{:.2} · {:?}",key.value as f64/unit,key.interpolation));
@@ -188,7 +212,7 @@ impl DesktopApp {
                     InspectorTab::Notes=>{}
                 }
             });
-            if !unlocked{ui.small("Track locked or save pending.");}
+            if !unlocked{ui.colored_label(AMBER,"Track locked or save pending.");}
         });
     }
 }

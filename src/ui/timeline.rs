@@ -1,7 +1,8 @@
 use super::{
-    AMBER, DesktopApp, MUTED, TEAL, egui,
+    AMBER, DesktopApp, MUTED, PANEL, TEAL, egui,
     geometry::{TimelineGeometry, snap_frame, source_shift},
     media_bin::AssetDrop,
+    preview::timecode,
 };
 use crate::{
     studio::Selection,
@@ -17,7 +18,10 @@ use follow::{FollowState, Measurement, reveal_x};
 #[cfg(test)]
 #[path = "tests/timeline_follow.rs"]
 mod timeline_follow_tests;
-
+use egui::Color32;
+const VIDEO: Color32 = Color32::from_rgb(130, 181, 255);
+const AUDIO: Color32 = Color32::from_rgb(108, 201, 177);
+const DIVIDER: Color32 = Color32::from_rgb(51, 56, 69);
 const HEADER: f32 = 148.0;
 const RULER: f32 = 27.0;
 const ROW: f32 = 55.0;
@@ -162,62 +166,82 @@ impl DesktopApp {
             || self.timeline.caption_capture
             || egui::DragAndDrop::has_any_payload(ui.ctx());
         let captured = self.timeline.follow.pointer_capture || transaction;
-        let frozen = captured
-            || self.dialog.is_some()
+        let blocked = self.dialog.is_some()
             || self.pending_save.is_some()
             || self.timeline.track_context.is_some();
+        let frozen = captured || blocked;
         let old_zoom = self.timeline.zoom;
         let mut fit = false;
-        ui.add_enabled_ui(!frozen, |ui| { ui.horizontal(|ui| {
-ui.strong("Timeline");
-            ui.separator();
-            ui.checkbox(&mut self.timeline.snapping, "Snap");
-if ui.checkbox(&mut self.timeline.follow.enabled, "Follow playhead").changed() {
-self.timeline.follow.suspended = false;
-self.timeline.follow.reveal = self.timeline.follow.enabled;
-}
-if ui.small_button("Center").on_hover_text("Center playhead without changing playback or zoom").clicked() {
-self.center_playhead_ui();
-}
-if self.timeline.follow.suspended {
-ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, seek, Center or re-enable Follow to resume");
-}
-            ui.label("Zoom");
-            ui.add(
-                egui::Slider::new(&mut self.timeline.zoom, 0.08..=16.0)
-                    .logarithmic(true)
-                    .show_value(false),
-            );
-            if ui.small_button("Fit").clicked() {
-                let viewport = measured.map_or(outer_before.width(), |m| m.viewport.width());
-                self.timeline.zoom = ((viewport - HEADER).max(0.0) / (self.total().max(300) as f32 + 90.0)).clamp(0.08, 16.0);
-                self.timeline.follow.reveal = false;
-                self.timeline.follow.center = false;
-                fit = true;
-            }
-            ui.separator();
-            if ui
-                .add_enabled(!self.studio.saving, egui::Button::new("+ Video").small())
-                .clicked()
-            {
-                self.studio.add_track(TrackKind::Video);
-            }
-            if ui
-                .add_enabled(!self.studio.saving, egui::Button::new("+ Audio").small())
-                .clicked()
-            {
-                self.studio.add_track(TrackKind::Audio);
-            }
-            if ui
-                .add_enabled(
-                    !self.studio.saving,
-                    egui::Button::new("+ Subtitles").small(),
-                )
-                .clicked()
-            {
-                self.add_subtitle_track_ui();
-            }
-        }); });
+        ui.add_enabled_ui(!frozen, |ui| {
+            ui.horizontal(|ui| {
+                ui.visuals_mut().selection.bg_fill = Color32::from_rgb(32, 78, 78);
+                ui.visuals_mut().selection.stroke.color = TEAL;
+                ui.label(egui::RichText::new("Timeline").strong().color(TEAL));
+                ui.separator();
+                ui.checkbox(&mut self.timeline.snapping, "Snap");
+                if ui
+                    .checkbox(&mut self.timeline.follow.enabled, "Follow playhead")
+                    .changed()
+                {
+                    self.timeline.follow.suspended = false;
+                    self.timeline.follow.reveal = self.timeline.follow.enabled;
+                }
+                if ui
+                    .small_button("Center")
+                    .on_hover_text("Center playhead without changing playback or zoom")
+                    .clicked()
+                {
+                    self.center_playhead_ui();
+                }
+                if self.timeline.follow.suspended {
+                    ui.colored_label(AMBER, "Follow paused")
+                        .on_hover_text("Play, seek, center or enable Follow to resume");
+                }
+                ui.colored_label(MUTED, "Zoom");
+                ui.add(
+                    egui::Slider::new(&mut self.timeline.zoom, 0.08..=16.0)
+                        .logarithmic(true)
+                        .show_value(false),
+                );
+                if ui.small_button("Fit").clicked() {
+                    let viewport = measured.map_or(outer_before.width(), |m| m.viewport.width());
+                    self.timeline.zoom = ((viewport - HEADER).max(0.0)
+                        / (self.total().max(300) as f32 + 90.0))
+                        .clamp(0.08, 16.0);
+                    self.timeline.follow.reveal = false;
+                    self.timeline.follow.center = false;
+                    fit = true;
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !self.studio.saving,
+                        egui::Button::new(egui::RichText::new("+ Video").color(VIDEO)).small(),
+                    )
+                    .clicked()
+                {
+                    self.studio.add_track(TrackKind::Video);
+                }
+                if ui
+                    .add_enabled(
+                        !self.studio.saving,
+                        egui::Button::new(egui::RichText::new("+ Audio").color(AUDIO)).small(),
+                    )
+                    .clicked()
+                {
+                    self.studio.add_track(TrackKind::Audio);
+                }
+                if ui
+                    .add_enabled(
+                        !self.studio.saving,
+                        egui::Button::new(egui::RichText::new("+ Subtitles").color(AMBER)).small(),
+                    )
+                    .clicked()
+                {
+                    self.add_subtitle_track_ui();
+                }
+            });
+        });
         let reset_view = self.timeline.follow.reset_pending;
         let mut adjustment = None;
         if !frozen
@@ -254,8 +278,26 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
         }
         let project = self.studio.project.clone();
         let tracks: Vec<_> = project.tracks.iter().rev().collect();
-        let width = ((self.total().max(300) as f32 + 90.0) * self.timeline.zoom + HEADER)
+        let mut width = ((self.total().max(300) as f32 + 90.0) * self.timeline.zoom + HEADER)
             .max(ui.available_width() - 14.0);
+        // Keep the release frame on the same canvas as the last preview. Only
+        // active moves can create new timeline space, never presses or trims.
+        let moving = self
+            .timeline
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.active && matches!(d.kind, DragKind::Move));
+        let dt = ui.input(|i| i.stable_dt);
+        let edge_target = |m| {
+            if blocked || reset_view || !down || released {
+                return None;
+            }
+            follow::drag_scroll_x(m, pointer?.x, dt)
+        };
+        if moving && let Some(m) = measured {
+            adjustment = edge_target(m);
+            width = width.max(adjustment.unwrap_or(m.offset.x) + 2.0 * m.viewport.width());
+        }
         let subtitle_rows = project.subtitle_tracks.len();
         let height = RULER + ROW * (tracks.len() + subtitle_rows) as f32;
         let outer = ui.available_rect_before_wrap();
@@ -282,13 +324,27 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                 pixels_per_frame: self.timeline.zoom,
             };
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 23, 29));
+            painter.rect_filled(rect, 0.0, Color32::from_rgb(19, 21, 28));
             let ruler = egui::Rect::from_min_max(
                 egui::pos2(g.origin, rect.top()),
                 egui::pos2(rect.right(), rect.top() + RULER),
             );
-            painter.rect_filled(ruler, 0.0, egui::Color32::from_rgb(35, 42, 51));
-            let fps = project.profile.frame_rate.num as f64 / project.profile.frame_rate.den as f64;
+            painter.rect_filled(ruler, 0.0, PANEL);
+            let clock = egui::Rect::from_min_max(rect.min, ruler.left_bottom());
+            painter.rect_filled(clock, 0.0, Color32::from_rgb(36, 40, 51));
+            painter.text(
+                clock.center(),
+                egui::Align2::CENTER_CENTER,
+                timecode(self.studio.playhead, project.profile.frame_rate),
+                egui::FontId::monospace(13.0),
+                AMBER,
+            );
+            painter.hline(
+                rect.x_range(),
+                ruler.bottom(),
+                egui::Stroke::new(1.0_f32, DIVIDER),
+            );
+
             let raw = (80.0 / self.timeline.zoom).ceil() as i64;
             let mut tick = 1_i64;
             for t in [
@@ -300,23 +356,33 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                 }
             }
             let left_frame = g.frame(ui.clip_rect().left()).max(0);
-            let right_frame = g
-                .frame(ui.clip_rect().right())
-                .min(self.total().max(300).saturating_add(90));
+            let right_frame = g.frame(ui.clip_rect().right().min(rect.right()));
             let mut f = (left_frame / tick) * tick;
             while f <= right_frame {
                 let x = g.x(f);
-                painter.line_segment(
-                    [
-                        egui::pos2(x, rect.top() + 17.0),
-                        egui::pos2(x, rect.bottom()),
-                    ],
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(43, 50, 59)),
+                let base = ruler.bottom();
+                painter.vline(
+                    x,
+                    base..=rect.bottom(),
+                    egui::Stroke::new(1.0_f32, Color32::from_rgb(36, 40, 50)),
                 );
+                painter.vline(x, base - 10.0..=base, egui::Stroke::new(1.0_f32, MUTED));
+                // Keep subdivisions aligned with whole frames at high zoom.
+                let divisions = if tick % 10 == 0 { 10 } else { 5 };
+                for i in 1..divisions {
+                    let minor = g.x(f.saturating_add(i * (tick / divisions)));
+                    let length = if i * 2 == divisions { 6.0 } else { 3.0 };
+                    painter.vline(
+                        minor,
+                        base - length..=base,
+                        egui::Stroke::new(1.0_f32, Color32::from_rgb(85, 94, 113)),
+                    );
+                }
+
                 painter.text(
                     egui::pos2(x + 4.0, rect.top() + 4.0),
                     egui::Align2::LEFT_TOP,
-                    format!("{:.1}s", f as f64 / fps),
+                    timecode(f, project.profile.frame_rate),
                     egui::FontId::monospace(10.0),
                     MUTED,
                 );
@@ -334,14 +400,21 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                     egui::pos2(g.origin, y),
                     egui::pos2(rect.right(), y + ROW),
                 );
-                if self.studio.selected_track == track.id {
-                    painter.rect_filled(row_rect, 0.0, egui::Color32::from_rgb(25, 37, 43));
+                let audio = track.kind == TrackKind::Audio;
+                let accent = if audio { AUDIO } else { VIDEO };
+                let active = self.studio.selected_track == track.id;
+                if active {
+                    painter.rect_filled(row_rect, 0.0, TEAL.gamma_multiply(0.07));
+                } else if row % 2 == 0 {
+                    painter.rect_filled(row_rect, 0.0, Color32::from_white_alpha(4));
                 }
-                painter.hline(
-                    rect.x_range(),
-                    y + ROW,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 55, 64)),
+                painter.vline(
+                    rect.left() + 1.5,
+                    y + 5.0..=y + ROW - 5.0,
+                    egui::Stroke::new(3.0_f32, if active { TEAL } else { accent }),
                 );
+
+                painter.hline(rect.x_range(), y + ROW, egui::Stroke::new(1.0_f32, DIVIDER));
                 for clip in &track.clips {
                     let Ok(duration) = clip.duration() else {
                         continue;
@@ -356,15 +429,18 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                         .selected
                         .as_ref()
                         .is_some_and(|s| s.clip == clip.id);
-                    let color = if track.kind == TrackKind::Audio {
-                        egui::Color32::from_rgb(71, 74, 109)
+                    let dim = track.hidden || track.muted;
+                    let color = if audio {
+                        Color32::from_rgb(30, 71, 66)
                     } else {
-                        egui::Color32::from_rgb(39, 91, 98)
+                        Color32::from_rgb(40, 61, 93)
                     };
+                    let edge = accent.gamma_multiply(if dim { 0.28 } else { 0.62 });
+
                     painter.rect_filled(
                         cr,
                         3.0,
-                        if track.hidden || track.muted {
+                        if dim {
                             color.gamma_multiply(0.55)
                         } else {
                             color
@@ -375,15 +451,16 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                         3.0,
                         egui::Stroke::new(
                             if selected { 2.0_f32 } else { 1.0_f32 },
-                            if selected {
-                                TEAL
-                            } else {
-                                color.gamma_multiply(1.4)
-                            },
+                            if selected { TEAL } else { edge },
                         ),
                         egui::StrokeKind::Inside,
                     );
                     if cr.width() > 22.0 {
+                        painter.hline(
+                            cr.left() + 4.0..=cr.right() - 4.0,
+                            cr.top() + 2.0,
+                            egui::Stroke::new(2.0_f32, if selected { TEAL } else { edge }),
+                        );
                         let name = project
                             .assets
                             .get(&clip.asset_id)
@@ -395,8 +472,8 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                             cr.left_top() + egui::vec2(7.0, 7.0),
                             egui::Align2::LEFT_TOP,
                             name,
-                            egui::FontId::proportional(11.0),
-                            egui::Color32::WHITE,
+                            egui::FontId::proportional(12.0),
+                            if dim { MUTED } else { Color32::WHITE },
                         );
                         if cr.width() > 65.0 {
                             cp.text(
@@ -404,7 +481,7 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                                 egui::Align2::LEFT_BOTTOM,
                                 format!("{} f", duration.0),
                                 egui::FontId::monospace(10.0),
-                                egui::Color32::from_gray(195),
+                                if dim { MUTED } else { accent },
                             );
                         }
                         if selected {
@@ -476,10 +553,16 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                 let x = g.x(marker.at.0);
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.top() + RULER)],
-                    egui::Stroke::new(2.0_f32, AMBER),
+                    egui::Stroke::new(1.0_f32, TEAL),
                 );
+                painter.circle_filled(egui::pos2(x, ruler.bottom() - 4.0), 3.0, TEAL);
             }
             let x = g.x(self.studio.playhead);
+            painter.vline(
+                x,
+                rect.y_range(),
+                egui::Stroke::new(4.0_f32, Color32::from_black_alpha(110)),
+            );
             painter.line_segment(
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                 egui::Stroke::new(1.5_f32, AMBER),
@@ -488,7 +571,9 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                 vec![
                     egui::pos2(x - 5.0, rect.top()),
                     egui::pos2(x + 5.0, rect.top()),
-                    egui::pos2(x, rect.top() + 7.0),
+                    egui::pos2(x + 5.0, rect.top() + 8.0),
+                    egui::pos2(x, rect.top() + 13.0),
+                    egui::pos2(x - 5.0, rect.top() + 8.0),
                 ],
                 AMBER,
                 egui::Stroke::NONE,
@@ -696,7 +781,11 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(31, 38, 46))
+                        .fill(if self.studio.selected_track == track.id {
+                            Color32::from_rgb(31, 50, 55)
+                        } else {
+                            PANEL
+                        })
                         .inner_margin(4.0)
                         .show(ui, |ui| {
                             ui.set_width(HEADER - 16.0);
@@ -783,6 +872,21 @@ ui.label("Follow paused").on_hover_text("Manual horizontal navigation: Play, see
             outer,
             content: output.content_size,
         });
+        // Include the threshold-crossing frame even if the mouse now stays still.
+        if self
+            .timeline
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.active && matches!(d.kind, DragKind::Move))
+            && self
+                .timeline
+                .follow
+                .measured
+                .and_then(edge_target)
+                .is_some()
+        {
+            ui.ctx().request_repaint();
+        }
         if !down || released {
             self.timeline.follow.pointer_capture = false;
             self.timeline.follow.transaction_capture = false;

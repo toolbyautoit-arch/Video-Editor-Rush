@@ -57,6 +57,26 @@ pub struct PlaybackHandle {
     last: PlaybackSnapshot,
 }
 impl PlaybackHandle {
+    #[cfg(test)]
+    pub(crate) fn for_test(status: PlaybackStatus, audio_available: bool) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                cancel: CancelToken::default(),
+                latest: clock::Latest::new(),
+            }),
+            last: PlaybackSnapshot {
+                frame: None,
+                position: Frame(0),
+                status,
+                audio_available,
+                peak_left: 0.0,
+                peak_right: 0.0,
+            },
+        }
+    }
+    pub(crate) fn last_snapshot(&self) -> &PlaybackSnapshot {
+        &self.last
+    }
     /// Moves the latest decoded image out of a one-slot mailbox. No waiting and
     /// no RGBA copy. An unchanged poll returns metadata and no duplicate image.
     pub fn poll(&mut self) -> PlaybackSnapshot {

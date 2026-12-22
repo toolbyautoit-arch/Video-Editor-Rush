@@ -893,7 +893,7 @@ fn actual_pending_draft_escape_and_detached_guards_preserve_local_cursor() {
 fn timeline_ruler(e: &Editor) -> egui::Rect {
     fn find(shape: &egui::Shape) -> Option<egui::Rect> {
         match shape {
-            egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(35, 42, 51) => {
+            egui::Shape::Rect(rect) if rect.fill == crate::ui::PANEL && rect.rect.height() == 27.0 => {
                 Some(rect.rect)
             }
             egui::Shape::Vec(children) => children.iter().find_map(find),

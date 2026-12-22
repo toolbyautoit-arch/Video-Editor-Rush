@@ -405,3 +405,28 @@ fn paused_playback_is_discarded_on_seek_edit_or_stop() {
         assert!(!next.load(Ordering::Acquire));
     }
 }
+#[test]
+fn audio_initializes_until_playing_and_resumes_without_a_false_warning() {
+    let (mut s, _rx) = ready();
+    s.toggle_playback();
+    assert_eq!(s.audio_status(), AudioStatus::Initializing);
+    for (status, available, expected) in [
+        (PlaybackStatus::Starting, false, AudioStatus::Initializing),
+        (PlaybackStatus::Starting, true, AudioStatus::Initializing),
+        (PlaybackStatus::Playing, true, AudioStatus::Active),
+        (PlaybackStatus::Playing, false, AudioStatus::Unavailable),
+    ] {
+        s.playback_handle = Some(PlaybackHandle::for_test(status, available));
+        s.poll();
+        assert_eq!(s.audio_status(), expected);
+        assert!(!s.status.contains("no audio output device"));
+        s.toggle_playback();
+        assert_eq!(s.audio_status(), AudioStatus::Idle);
+        assert!(!s.audio_available);
+        s.toggle_playback();
+        assert_eq!(s.audio_status(), expected);
+        assert_eq!(s.audio_available, expected == AudioStatus::Active);
+    }
+    s.stop_playback();
+    assert_eq!(s.audio_status(), AudioStatus::Idle);
+}

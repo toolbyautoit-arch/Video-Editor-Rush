@@ -97,6 +97,13 @@ struct PreviewIdentity {
     cancel: CancelToken,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioStatus {
+    Idle,
+    Initializing,
+    Active,
+    Unavailable,
+}
 /// One open canonical document. Public fields are observations; GUI changes use methods.
 pub struct Studio {
     pub project: Project,
@@ -909,15 +916,35 @@ impl Studio {
             self.finish_export(JobState::Cancelled, "Export cancelled".into());
         }
     }
+    pub(crate) fn audio_status(&self) -> AudioStatus {
+        if !self.playing {
+            return AudioStatus::Idle;
+        }
+        // The handle retains metadata across pause, even when no new frame arrives.
+        match self
+            .playback_handle
+            .as_ref()
+            .map(PlaybackHandle::last_snapshot)
+        {
+            Some(s) if s.status == PlaybackStatus::Playing => {
+                if s.audio_available {
+                    AudioStatus::Active
+                } else {
+                    AudioStatus::Unavailable
+                }
+            }
+            _ => AudioStatus::Initializing,
+        }
+    }
     pub fn toggle_playback(&mut self) {
         // The session exists even while the worker is preparing its handle.
         if let Some(paused) = &self.playback_paused {
             paused.store(self.playing, Ordering::Release);
             self.playing = !self.playing;
+            self.audio_available = self.audio_status() == AudioStatus::Active;
             self.status = if self.playing {
                 "Resuming playback".into()
             } else {
-                self.audio_available = false;
                 "Playback paused".into()
             };
             return;
@@ -1037,7 +1064,7 @@ impl Studio {
             let s = h.poll();
             if self.playing {
                 self.playhead = s.position.0;
-                self.audio_available = s.audio_available;
+                self.audio_available = self.audio_status() == AudioStatus::Active;
                 if let Some(f) = s.frame {
                     self.preview = Some(f.image);
                     self.preview_revision = self.preview_revision.wrapping_add(1);
@@ -1050,7 +1077,7 @@ impl Studio {
                     self.status = if s.audio_available {
                         "Playing".into()
                     } else {
-                        "Playing (video only: no audio output device)".into()
+                        "Playing (video only: audio unavailable)".into()
                     }
                 }
                 PlaybackStatus::Ended => {

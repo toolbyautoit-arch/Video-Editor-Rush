@@ -1,8 +1,10 @@
+pub(super) mod art;
+use art::{PANEL, TEAL};
 pub(super) mod missing_search;
 pub(super) mod named_bins;
 pub(super) mod relink;
 pub(super) mod source_monitor;
-use super::{BinTab, DesktopApp, MUTED, TEAL, dialogs::PathKind, egui};
+use super::{BinTab, DesktopApp, Dialog, MUTED, dialogs::PathKind, egui};
 use crate::timeline::AssetId;
 #[derive(Clone)]
 pub(super) struct AssetDrop(pub AssetId);
@@ -14,12 +16,17 @@ impl DesktopApp {
             && !egui::DragAndDrop::has_payload_of_type::<AssetDrop>(ctx)
     }
     pub(super) fn media_bin(&mut self, ui: &mut egui::Ui) {
+        ui.painter()
+            .rect_filled(ui.available_rect_before_wrap(), 5, PANEL);
         egui::ScrollArea::vertical()
             .id_salt("source-bin-panel")
             .show(ui, |ui| self.media_bin_contents(ui));
     }
     fn media_bin_contents(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(22., 22.), egui::Sense::hover());
+            art::folder(ui.painter(), r.center(), 0.43);
+            ui.visuals_mut().selection.bg_fill = egui::Color32::from_rgb(34, 79, 81);
             ui.selectable_value(&mut self.bin_tab, BinTab::Media, "Media");
             ui.selectable_value(&mut self.bin_tab, BinTab::History, "History");
         });
@@ -59,32 +66,6 @@ impl DesktopApp {
                 .hint_text("Search media...")
                 .desired_width(f32::INFINITY),
         );
-        ui.horizontal(|ui| {
-            let visible = self
-                .studio
-                .project
-                .assets
-                .iter()
-                .filter(|(id, a)| {
-                    self.named_bins.includes(&self.studio, id)
-                        && a.path
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(&self.search.to_lowercase())
-                })
-                .count();
-            ui.small(format!(
-                "{visible}/{} source files",
-                self.studio.project.assets.len()
-            ));
-            if ui
-                .add_enabled(self.import_enabled(), egui::Button::new("+ Import").small())
-                .clicked()
-            {
-                self.open_path_dialog(PathKind::Import, None);
-            }
-        });
-        ui.separator();
         let needle = self.search.to_lowercase();
         let assets: Vec<_> = self
             .studio
@@ -97,20 +78,85 @@ impl DesktopApp {
             })
             .map(|(id, a)| (id.clone(), a.clone()))
             .collect();
+        let empty = self.studio.project.assets.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}/{} source files",
+                    assets.len(),
+                    self.studio.project.assets.len()
+                ))
+                .small()
+                .color(MUTED),
+            );
+            if !empty {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(self.import_enabled(), art::primary("+ Import"))
+                        .clicked()
+                    {
+                        self.open_path_dialog(PathKind::Import, None);
+                    }
+                });
+            }
+        });
+        ui.separator();
+        if assets.is_empty() {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(19, 22, 29))
+                .corner_radius(6)
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if empty {
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(52., 46.), egui::Sense::hover());
+                            art::folder(ui.painter(), r.center(), 1.);
+                            ui.strong("Start your library");
+                            ui.small("Video, images and audio");
+                            ui.add_space(5.);
+                            if self.tools_available {
+                                if ui
+                                    .add_enabled(self.import_enabled(), art::primary("+ Import"))
+                                    .clicked()
+                                {
+                                    self.open_path_dialog(PathKind::Import, None);
+                                }
+                            } else if ui
+                                .button("Open Help")
+                                .on_hover_text("FFmpeg tools unavailable")
+                                .clicked()
+                            {
+                                self.dialog = Some(Dialog::Help);
+                            }
+                        } else {
+                            ui.colored_label(
+                                MUTED,
+                                if self.search.is_empty() {
+                                    "No sources in this view. Import media or choose another bin."
+                                } else {
+                                    "No matching media."
+                                },
+                            );
+                            if ui.button("Show all media").clicked() {
+                                self.search.clear();
+                                self.named_bins.filter = named_bins::BinFilter::All;
+                            }
+                        }
+                    });
+                });
+            if empty {
+                return;
+            }
+        }
         egui::ScrollArea::vertical()
             .id_salt("media-scroll")
-            .max_height(90.0)
+            .max_height(if self.selected_asset.is_some() {
+                90.
+            } else {
+                (ui.available_height() - 54.).max(90.)
+            })
             .show(ui, |ui| {
-                if assets.is_empty() {
-                    ui.colored_label(
-                        MUTED,
-                        if self.search.is_empty() {
-                            "No sources in this view. Import media or choose another bin."
-                        } else {
-                            "No matching media."
-                        },
-                    );
-                }
                 for (id, asset) in assets {
                     let name = asset
                         .path
@@ -132,7 +178,8 @@ impl DesktopApp {
                                 name
                             ),
                         )
-                        .wrap()
+                        .min_size(egui::vec2(ui.available_width(), 22.))
+                        .truncate()
                         .sense(egui::Sense::click_and_drag()),
                     );
                     response.dnd_set_drag_payload(AssetDrop(id.clone()));
@@ -192,7 +239,7 @@ impl DesktopApp {
             if ui
                 .add_enabled(
                     self.source_controls_enabled(ui.ctx()),
-                    egui::Button::new("+ Add to selected track"),
+                    art::primary("+ Add to selected track"),
                 )
                 .clicked()
             {

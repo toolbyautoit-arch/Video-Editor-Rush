@@ -66,27 +66,32 @@ impl TimelineRenderPlan {
     }
     pub fn input_args(&self) -> Vec<OsString> {
         let mut a = Vec::new();
-        for (path, still) in self.inputs.iter().zip(&self.stills) {
-            if *still {
-                a.extend([
-                    "-f".into(),
-                    "image2".into(),
-                    "-pattern_type".into(),
-                    "none".into(),
-                    "-loop".into(),
-                    "1".into(),
-                    "-framerate".into(),
-                    format!(
-                        "{}/{}",
-                        self.project.profile.frame_rate.num, self.project.profile.frame_rate.den
-                    )
-                    .into(),
-                ]);
-            }
-            a.push("-i".into());
-            a.push(path.as_os_str().to_owned());
+        for slot in 0..self.inputs.len() {
+            self.append_input(&mut a, slot);
         }
         a
+    }
+    fn append_input(&self, a: &mut Vec<OsString>, slot: usize) {
+        let path = &self.inputs[slot];
+        let still = &self.stills[slot];
+        if *still {
+            a.extend([
+                "-f".into(),
+                "image2".into(),
+                "-pattern_type".into(),
+                "none".into(),
+                "-loop".into(),
+                "1".into(),
+                "-framerate".into(),
+                format!(
+                    "{}/{}",
+                    self.project.profile.frame_rate.num, self.project.profile.frame_rate.den
+                )
+                .into(),
+            ]);
+        }
+        a.push("-i".into());
+        a.push(path.as_os_str().to_owned());
     }
     pub fn filtergraph(&self) -> String {
         self.graph.clone()

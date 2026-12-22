@@ -19,7 +19,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Shotcut Rust — Video Editor",
+        "Video Editor Rush",
         options,
         Box::new(move |_cc| {
             let mut app = DesktopApp::new(tools, base_dir);

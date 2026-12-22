@@ -629,14 +629,67 @@ fn still_and_short_source_padding_match_original_at_end() {
         .duration = Frame(65);
     p.tracks[0].clips[0].out_frame = SourceFrame::integer(63);
     let plan = timeline::compile(&p, &f.0).unwrap();
-    let tail = graph(&plan.video_job(&tools, Frame(65)).unwrap());
-    assert!(
-        !tail.contains("[0:0]"),
-        "inactive clip must not demand prefix pixel work"
-    );
-    assert!(
-        tail.contains("[1:0]"),
-        "retained clips keep original input indices"
-    );
+    let job = plan.video_job(&tools, Frame(65)).unwrap();
+    assert_eq!(input_count(&job), 1);
+    assert!(graph(&job).contains("[0:0]"));
+    assert!(job.args.iter().any(|arg| arg == "image2"));
+    assert_eq!(input_count(&plan.audio_job(&tools, Frame(65)).unwrap()), 0);
     assert_oracle(&p, &f, &tools, &[59, 60, 62, 63, 64, 65, 69]);
+}
+fn input_count(job: &JobSpec) -> usize {
+    job.args.iter().filter(|arg| *arg == "-i").count()
+}
+#[test]
+fn playback_prunes_completed_cuts_but_keeps_future_inputs_and_exact_clocks() {
+    let tools = tools();
+    let f = Fixture::new();
+    f.moving(&tools);
+    let mut p = project();
+    let template = p.tracks[0].clips[0].clone();
+    p.tracks[0].clips = (0..4)
+        .map(|i| {
+            let mut c = template.clone();
+            c.id = format!("cut{i}");
+            c.start = Frame(i * 12);
+            c.in_frame = SourceFrame::integer(i * 5);
+            c.out_frame = SourceFrame::integer(i * 5 + 10);
+            c.effects = Effects::neutral(Frame(10));
+            c
+        })
+        .collect();
+    let plan = timeline::compile(&p, &f.0).unwrap();
+    let audio = original(&plan, &tools, false);
+    for (at, expected) in [(22, 2), (24, 2), (33, 2), (34, 1), (40, 1)] {
+        let video = plan.video_job(&tools, Frame(at)).unwrap();
+        let sound = plan.audio_job(&tools, Frame(at)).unwrap();
+        assert_eq!(input_count(&video), expected);
+        assert_eq!(input_count(&sound), expected);
+        assert!(run(&sound) == audio[at as usize * 1600 * 8..]);
+    }
+    assert_eq!(plan.input_args().iter().filter(|a| *a == "-i").count(), 4);
+    assert_oracle(&p, &f, &tools, &[22, 24, 33, 34, 40]);
+}
+#[test]
+fn preview_does_not_open_past_or_future_media() {
+    let tools = tools();
+    let f = Fixture::new();
+    f.moving(&tools);
+    let mut p = project();
+    let mut middle = p.tracks[0].clips[0].clone();
+    let mut asset = p.assets[&middle.asset_id].clone();
+    asset.path = "middle.mkv".into();
+    std::fs::copy(f.0.join("moving.mkv"), f.0.join("middle.mkv")).unwrap();
+    middle.asset_id = AssetId::new("middle").unwrap();
+    p.assets.insert(middle.asset_id.clone(), asset);
+    middle.id = "middle".into();
+    middle.start = Frame(61);
+    let mut last = p.tracks[0].clips[0].clone();
+    last.id = "last".into();
+    last.start = Frame(121);
+    p.tracks[0].clips.extend([middle, last]);
+    let plan = timeline::compile(&p, &f.0).unwrap();
+    std::fs::remove_file(f.0.join("moving.mkv")).unwrap();
+    for at in [60, 61] {
+        timeline::preview(&plan, &tools, Frame(at), &CancelToken::default()).unwrap();
+    }
 }
