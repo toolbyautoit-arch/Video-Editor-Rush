@@ -69,9 +69,10 @@ Select a destination track and double-click a media row to append, or drag the r
 Mute affects sound, Hide picture, and Lock edits. Only empty media tracks can be removed directly. Muted/hidden clips still contribute to duration. Missing sources are diagnosed, not silently replaced.
 
 - Click to select, scrub the ruler/transport slider to seek; Zoom/Fit and Snap operate on the graphical timeline.
-- Drag a media clip body to move, or an edge to trim. Escape cancels a draft. Invalid bounds, locks and collisions report errors.
-- **S**, toolbar Split or **Timeline > Split selected** splits strictly inside the selected item. **Delete / Lift** leaves a gap; **Timeline > Ripple delete selected** shifts later same-track media by the removed duration, retaining other preexisting gaps.
-- Ctrl+C/X/V copy/cut/paste media; paste uses the playhead and compatible selected track. Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z operate bounded 100-snapshot history. New edits clear redo.
+- Drag a clip body to move it or an edge to trim it. **Ctrl+click** toggles clips on one track and **Shift+click** selects a range. Release the modifier, then drag any selected clip to move the group together. The first clip stops at frame zero and spacing within the group stays intact. If clips block the group at frame zero, Rush makes room on the destination track. Other overlaps and moves to locked tracks are rejected. Escape cancels a drag.
+- Use **S**, toolbar **Split** or **Timeline > Split selected** to divide one clip at the playhead. To remove a middle section, split at each end, select the middle clip and press **Delete**. Later clips on that track move up by the removed duration. Existing gaps keep their length. Other tracks, captions and markers stay at their original times.
+- **Delete**, **X**, **Shift+Delete** and **Timeline > Ripple delete selected** close the gaps left by one or more selected clips. **Ctrl+X** also puts those clips on the clipboard. To leave a gap, select one clip and choose **Lift**. After a ripple, the playhead follows the retained media or lands at the join if its frame was removed.
+- **Ctrl+C** copies media. **Ctrl+V** inserts the copied clips back to back at the playhead on a compatible track. **Ctrl+Z** undoes a whole group move, removal or paste in one step. **Ctrl+Y** or **Ctrl+Shift+Z** redoes it. History holds up to 100 snapshots. New edits clear redo.
 - **Timeline > Add marker at playhead** creates a point marker; [Manage markers](#point-markers-and-chapter-sidecars) adds editing/navigation. Inspector Notes commit through **Apply notes**.
 
 Source ranges are half-open `[in,out)`. **Properties > Apply speed** supports positive constant 1/16x..16x speed, without automatic ripple or fade retiming. Fractional output effect-clock trim deltas and negative effect offsets are rejected. Reverse/variable-speed ramps are not implemented.
@@ -252,7 +253,9 @@ Watch the Jobs drawer for **Completed**, not just nonzero progress. One video ex
 | Ctrl+Z / Y or Ctrl+Shift+Z | Undo / Redo |
 | Ctrl+X / C / V | Media cut / copy / paste |
 | Space | Play / pause |
-| S / Delete | Split / remove selected caption; media split/lift otherwise; transition Delete restores cut |
+| S | Split the selected clip or caption at the playhead |
+| Delete | Ripple delete selected media, remove a selected caption or restore the cut at a selected transition |
+| X / Shift+Delete | Ripple delete selected media |
 | Left / Right; Home / End | Step frame; first / last frame |
 | Escape | Cancel dialog or timeline draft |
 

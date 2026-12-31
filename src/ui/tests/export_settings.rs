@@ -104,6 +104,43 @@ fn fake_capability_arrival_gates_hardware_without_resetting_selection() {
     assert!(e.rect("driver unavailable").is_some());
 }
 #[test]
+fn closing_and_reopening_export_preserve_active_checks_and_completed_results() {
+    let mut e = editor();
+    e.app.tools_available = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.app.export_ui.set_test_events(rx);
+    e.click("Cancel");
+    e.app.open_path_dialog(dialogs::PathKind::Export, None);
+    tx.send(EncoderProbeEvent::Checked {
+        codec: VideoCodec::H264,
+        backend: EncodingBackend::Nvenc,
+        available: true,
+        detail: "session verified".into(),
+    })
+    .unwrap();
+    e.frame(vec![]);
+    e.click("NVIDIA NVENC");
+    assert_eq!(settings(&e).backend, EncodingBackend::Nvenc);
+    e.click("Cancel");
+    tx.send(EncoderProbeEvent::Finished).unwrap();
+    e.frame(vec![]);
+    e.app.open_path_dialog(dialogs::PathKind::Export, None);
+    e.click("NVIDIA NVENC");
+    assert_eq!(settings(&e).backend, EncodingBackend::Nvenc);
+    assert!(
+        e.rect("Checking runtime encoder initialization...")
+            .is_none()
+    );
+    e.click("Refresh encoders");
+    // No real toolchain in this fixture. Manual refresh invalidates old proof.
+    assert_eq!(settings(&e).backend, EncodingBackend::Nvenc);
+    assert!(
+        !e.app
+            .configured_export_enabled("C:/workspace/new.mp4", settings(&e))
+    );
+}
+
+#[test]
 fn actual_export_submit_disabled_without_tools_and_preserves_snapshot() {
     let mut e = editor();
     let before = e.app.studio.project.clone();
@@ -238,7 +275,18 @@ fn explicit_cpu_codec_choices_change_gpu_draft_only_on_labeled_action() {
     e.frame(vec![]);
     e.click("NVIDIA NVENC");
     assert_eq!(settings(&e).backend, EncodingBackend::Nvenc);
+    e.click("Source lossless");
+    assert!(settings(&e).source_lossless());
+    assert!(
+        e.rect(crate::ui::export_settings::SOURCE_LOSSLESS_HINT)
+            .is_some()
+    );
+    e.click("CPU");
+    assert_eq!(settings(&e).quality, ExportQuality::High);
+    e.click("NVIDIA NVENC");
+    e.click("Source lossless");
     e.click("HEVC / MP4");
+    assert_eq!(settings(&e).quality, ExportQuality::High);
     assert_eq!(settings(&e).backend, EncodingBackend::Nvenc);
     e.click("VP9 / WebM (CPU)");
     assert_eq!(settings(&e).backend, EncodingBackend::Cpu);
@@ -280,7 +328,9 @@ fn export_actions_stay_on_screen_with_expanded_diagnostics_and_custom_quality() 
         e.frame(vec![]);
     }
     e.click("Encoder diagnostics");
-    assert!(e.rect("Compiled encoder names alone do not prove a working driver/device. GPU accelerates encoding only.").is_some(), "diagnostics must actually expand");
+    let anchor =
+        "These checks test encoder startup. GPU decoding depends on the source and timeline.";
+    assert!(e.rect(anchor).is_some(), "diagnostics must actually expand");
     e.frame(vec![]);
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 760.0));
     for label in ["Cancel", "Export video"] {
@@ -296,7 +346,6 @@ fn export_actions_stay_on_screen_with_expanded_diagnostics_and_custom_quality() 
         e.rect("Full path").is_some(),
         "form scrolls instead of growing above viewport"
     );
-    let anchor = "Compiled encoder names alone do not prove a working driver/device. GPU accelerates encoding only.";
     let initial_y = e.rect(anchor).unwrap().top();
     assert!(
         e.rect("Review project profile...").is_none(),

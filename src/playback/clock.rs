@@ -69,6 +69,10 @@ impl<T> Latest<T> {
             });
         }
     }
+    /// Read metadata without removing a pending value or waiting on a writer.
+    pub fn peek<U>(&self, read: impl FnOnce(&T) -> U) -> Option<U> {
+        self.0.try_lock().ok()?.as_ref().map(read)
+    }
     /// A UI poll never waits for the producer. Values are moved, not deep-copied.
     pub fn take(&self) -> Option<T> {
         self.0.try_lock().ok()?.take()
@@ -83,5 +87,6 @@ mod tests {
         let mailbox = Latest::<u8>::new();
         let _lock = mailbox.0.lock().unwrap();
         assert_eq!(mailbox.take(), None);
+        assert_eq!(mailbox.peek(|value| *value), None);
     }
 }

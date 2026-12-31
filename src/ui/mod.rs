@@ -2,6 +2,7 @@
 mod actions;
 mod analysis;
 mod chapter_export;
+mod clipboard;
 mod dialogs;
 mod export_settings;
 mod geometry;
@@ -56,6 +57,7 @@ pub struct DesktopApp {
     drop_notice: Option<String>,
     texture: Option<egui::TextureHandle>,
     texture_revision: Option<u64>,
+    texture_snapshot: (u64, u64),
     styled: bool,
     dialog: Option<Dialog>,
     pending_save: Option<Intent>,
@@ -69,6 +71,7 @@ pub struct DesktopApp {
     inspector: inspector::InspectorState,
     timeline: timeline::TimelineState,
     timeline_document_epoch: u64,
+    deferred_seek: Option<i64>,
     show_jobs: bool,
     show_bin: bool,
     show_inspector: bool,
@@ -78,18 +81,21 @@ pub struct DesktopApp {
 
 impl DesktopApp {
     pub fn new(tools: Option<Toolchain>, base_dir: PathBuf) -> Self {
+        let mut studio = Studio::new(tools.clone(), base_dir);
+        studio.enable_preroll();
         Self {
             tools_available: tools.is_some(),
             export_ui: export_settings::ExportUi::new(tools.clone()),
             analysis: analysis::AnalysisUi::new(tools.clone()),
-            source_monitor: media_bin::source_monitor::SourceMonitorState::new(tools.clone()),
+            source_monitor: media_bin::source_monitor::SourceMonitorState::new(tools),
             subtitles: subtitles::SubtitleState::default(),
             transitions: transitions::TransitionState::default(),
-            studio: Studio::new(tools, base_dir),
+            studio,
             tool_error: None,
             drop_notice: None,
             texture: None,
             texture_revision: None,
+            texture_snapshot: (0, 0),
             styled: false,
             dialog: None,
             pending_save: None,
@@ -102,6 +108,7 @@ impl DesktopApp {
             inspector: inspector::InspectorState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_document_epoch: 0,
+            deferred_seek: None,
             show_jobs: false,
             show_bin: true,
             show_inspector: true,
@@ -115,16 +122,42 @@ impl DesktopApp {
     fn total(&self) -> i64 {
         self.studio.project.duration().map(|v| v.0).unwrap_or(0)
     }
+    fn display_playhead(&self) -> i64 {
+        self.deferred_seek.unwrap_or(self.studio.playhead)
+    }
+    fn drag_seek_ui(&mut self, frame: i64) {
+        if self.deferred_seek.is_none() {
+            self.cancel_timeline_gestures();
+            // Disarm a previous release while its still finishes, without cancelling it.
+            if self.studio.preview_pending() {
+                self.studio.stop_playback();
+            }
+        }
+        self.deferred_seek = Some(frame);
+    }
+    fn flush_drag_seek(&mut self, down: bool, pending: bool) {
+        let Some(frame) = self.deferred_seek else {
+            return;
+        };
+        if !down {
+            self.seek_ui(frame);
+        } else if !pending {
+            self.deferred_seek = None;
+            self.studio.seek_preview(frame);
+        }
+    }
     fn import_enabled(&self) -> bool {
         self.tools_available && !self.studio.saving
     }
     fn selected_effects_unlocked(&self) -> bool {
-        self.studio
-            .selected
-            .as_ref()
-            .and_then(|s| self.studio.project.find_clip(&s.clip))
-            .is_some_and(|(t, _)| !t.locked)
+        self.studio.selection_count() == 1
             && !self.studio.saving
+            && self
+                .studio
+                .selected
+                .as_ref()
+                .and_then(|s| self.studio.project.find_clip(&s.clip))
+                .is_some_and(|(t, _)| !t.locked)
     }
     fn selected_unlocked(&self) -> bool {
         self.selected_effects_unlocked()
@@ -246,20 +279,108 @@ impl DesktopApp {
             }
         }
         self.handle_drops(ctx);
-        self.shortcuts(ctx);
-        self.update_texture(ctx);
+        let click_first = self.click_before_clipboard(ctx);
+        if !click_first {
+            self.shortcuts(ctx);
+        }
         self.shell(ctx);
+        if click_first {
+            self.shortcuts(ctx);
+        }
+        // Poll consumed any finished preview. Use the newest pointer position from
+        // this pass, even if no slider change event arrives while the mouse rests.
+        let drag_update = self.deferred_seek.is_some();
+        if drag_update {
+            self.flush_drag_seek(
+                ctx.input(|i| i.pointer.primary_down()),
+                self.studio.preview_pending(),
+            );
+        }
         self.analysis.show(ctx);
         self.dialogs(ctx);
-        ctx.request_repaint_after(Duration::from_millis(if self.studio.playing {
-            16
+        // A cache hit after painting has no pending worker to drive the next frame.
+        if ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+            && (drag_update
+                || self.texture_revision != Some(self.studio.preview_revision)
+                || self.studio.playing
+                || self.studio.preview_pending())
+        {
+            ctx.request_repaint();
         } else {
-            60
-        }));
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
     }
 }
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.show(ctx);
     }
+}
+
+#[test]
+fn monitor_proxy_drag_repaints_at_each_tick_without_worker_activity() {
+    let mut app = tests::populated();
+    let ctx = egui::Context::default();
+    let pass = |app: &mut DesktopApp, events| {
+        let input = egui::RawInput {
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.show(ctx));
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    for _ in 0..4 {
+        pass(&mut app, vec![]);
+    }
+    assert!(!pass(&mut app, vec![]).is_zero());
+    let button = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(0., 0.),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    pass(&mut app, vec![button(true)]);
+    // Simulate one ready proxy per tick; no outstanding decoder to drive repaint.
+    app.studio.preview = Some(crate::render::PreviewFrame {
+        width: 480,
+        height: 270,
+        rgba: vec![255; 480 * 270 * 4],
+    });
+    for frame in 1..=60 {
+        app.studio.preview_revision += 1;
+        app.drag_seek_ui(frame);
+        assert!(pass(&mut app, vec![]).is_zero());
+        assert_eq!(app.texture_revision, Some(app.studio.preview_revision));
+        assert_eq!(app.studio.playhead, frame);
+        assert!(!app.studio.preview_pending());
+    }
+    app.drag_seek_ui(83);
+    pass(&mut app, vec![button(false)]);
+    assert_eq!(app.studio.playhead, 83);
+}
+
+#[test]
+fn playback_repaints_immediately_but_pause_settles() {
+    let mut app = DesktopApp::new(None, ".".into());
+    let ctx = egui::Context::default();
+    let mut delay = |playing, focused| {
+        app.studio.playing = playing;
+        let input = egui::RawInput {
+            predicted_dt: 1.0 / 120.0,
+            focused,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.show(ctx));
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    for _ in 0..4 {
+        delay(false, true);
+    }
+    assert!(!delay(false, true).is_zero());
+    assert!(delay(true, true).is_zero());
+    delay(false, true); // egui can request a follow-up pass after an immediate repaint.
+    assert!(!delay(false, true).is_zero());
+    delay(true, false);
+    assert!(!delay(true, false).is_zero());
 }

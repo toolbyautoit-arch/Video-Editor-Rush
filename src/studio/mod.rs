@@ -25,15 +25,19 @@ use std::{
 
 mod chapter_files;
 mod chapters;
+mod cut_preview;
 use chapters::PendingChapters;
+use cut_preview::Cut;
 mod extras;
 mod managed_import;
 mod media_bins;
 mod missing_search;
 pub use missing_search::MissingSearchReport;
 use missing_search::PendingSearch;
+mod prewarm;
 mod relink;
 use relink::PendingRelink;
+mod selection;
 mod source_range;
 mod subtitle_files;
 mod tracks;
@@ -74,27 +78,36 @@ pub struct JobRecord {
 }
 #[derive(Clone)]
 struct Snapshot {
+    cut: Cut,
     project: Project,
     missing: Vec<PathBuf>,
     selected: Option<Selection>,
+    additional_clips: HashSet<String>,
     extra: Option<ExtraSelection>,
     selected_track: String,
     playhead: i64,
 }
 #[derive(Clone)]
 struct Clipboard {
-    clip: Clip,
+    clips: Vec<Clip>,
     kind: TrackKind,
 }
 
 // Retained across pending -> active -> successful publication/acceptance. The
 // shared token and terminal error check make this more than a playhead cache.
+#[derive(Clone)]
 struct PreviewIdentity {
     generation: u64,
     revision: u64,
+    // A split can keep an in-flight decode for exactly the same picture.
+    worker_revision: u64,
     request: u64,
     frame: Frame,
     cancel: CancelToken,
+    // Scrub requests can share the immutable document, never the token.
+    project: Arc<Project>,
+    duration: Frame,
+    base: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +122,8 @@ pub struct Studio {
     pub project: Project,
     pub base_dir: PathBuf,
     pub selected: Option<Selection>,
+    // The primary clip anchors Shift-click. Other selected IDs share its track.
+    additional_clips: HashSet<String>,
     extra: Option<ExtraSelection>,
     pub selected_track: String,
     pub playhead: i64,
@@ -148,6 +163,10 @@ pub struct Studio {
     replies: Receiver<Reply>,
     preview_slot: Arc<(Mutex<PreviewSlot>, Condvar)>,
     preview_identity: Option<PreviewIdentity>,
+    // The retained picture can predate an edit even after its request is cancelled.
+    preview_snapshot: Option<(u64, u64, Frame)>,
+    reused_picture: Option<u64>,
+    preroll: Option<prewarm::Preroll>,
     shutdown: CancelToken,
     // Cloned into each queued import; replacement cancels both queued and active
     // probes without treating ordinary timeline revisions as document changes.
@@ -177,6 +196,7 @@ impl Studio {
             project,
             base_dir,
             selected: None,
+            additional_clips: HashSet::new(),
             extra: None,
             selected_track: "track-1".into(),
             playhead: 0,
@@ -219,6 +239,9 @@ impl Studio {
             replies,
             preview_slot,
             preview_identity: None,
+            preview_snapshot: None,
+            reused_picture: None,
+            preroll: None,
             shutdown,
             import_cancel: CancelToken::default(),
             export_handle: None,
@@ -252,29 +275,47 @@ impl Studio {
         !self.redo.is_empty()
     }
     pub fn can_paste(&self) -> bool {
-        self.clipboard
-            .as_ref()
-            .is_some_and(|c| self.project.assets.contains_key(&c.clip.asset_id))
+        self.clipboard.as_ref().is_some_and(|c| {
+            !c.clips.is_empty()
+                && c.clips
+                    .iter()
+                    .all(|clip| self.project.assets.contains_key(&clip.asset_id))
+        })
     }
     fn snapshot(&self) -> Snapshot {
         Snapshot {
+            cut: Cut::Other,
             project: self.project.clone(),
             missing: self.missing.clone(),
             selected: self.selected.clone(),
+            additional_clips: self.additional_clips.clone(),
             extra: self.extra.clone(),
             selected_track: self.selected_track.clone(),
             playhead: self.playhead,
         }
     }
     fn restore(&mut self, s: Snapshot) {
+        let media_cut = !matches!(s.cut, Cut::Other)
+            && self.project.assets == s.project.assets
+            && self.missing.is_empty()
+            && s.missing.is_empty()
+            && self.preroll.is_some();
+        let picture = if media_cut {
+            self.cut_picture(&s.project, s.playhead, s.cut)
+        } else {
+            None
+        };
         self.project = s.project;
         self.missing = s.missing;
-        self.invalidate_preview(true);
+        if !media_cut {
+            self.invalidate_preview(true);
+        }
         self.selected = s.selected;
+        self.additional_clips = s.additional_clips;
         self.extra = s.extra;
         self.selected_track = s.selected_track;
         self.playhead = s.playhead;
-        self.changed();
+        self.finish_edit(picture);
     }
     fn push_history(stack: &mut Vec<Snapshot>, s: Snapshot) {
         if stack.len() == HISTORY_LIMIT {
@@ -307,6 +348,10 @@ impl Studio {
     }
     fn allocate(&mut self, kind: &str) -> String {
         self.remember_ids();
+        self.allocate_reserved(kind)
+    }
+    // Reserve all existing identifiers once before allocating an entire group.
+    fn allocate_reserved(&mut self, kind: &str) -> String {
         loop {
             self.next_id = self
                 .next_id
@@ -337,6 +382,8 @@ impl Studio {
             .as_ref()
             .is_some_and(|s| s.try_send(job).is_ok())
         {
+            // Save/export, relink and other admitted I/O take priority over speculation.
+            self.cancel_preroll();
             true
         } else {
             self.status = "Error: background queue is full or unavailable".into();
@@ -344,6 +391,7 @@ impl Studio {
         }
     }
     fn invalidate_preview(&mut self, clear: bool) {
+        self.cancel_preroll();
         if let Some(identity) = self.preview_identity.take() {
             identity.cancel.cancel();
         }
@@ -358,57 +406,86 @@ impl Studio {
         slot.completed = None;
         if clear {
             self.preview = None;
+            self.preview_snapshot = None;
             self.preview_revision = self.preview_revision.wrapping_add(1);
         }
     }
     fn request_preview(&mut self) {
-        self.invalidate_preview(false);
-        let Ok(duration) = self.project.duration() else {
+        self.schedule_preview(true);
+    }
+    fn schedule_preview(&mut self, force: bool) {
+        let generation = self.generation.load(Ordering::Acquire);
+        let previous = self.preview_identity.as_ref().filter(|p| {
+            !force
+                && p.generation == generation
+                && p.revision == self.revision
+                && p.request == self.request
+                && p.base == self.base_dir
+        });
+        let Some(duration) = previous
+            .map(|p| p.duration)
+            .or_else(|| self.project.duration().ok())
+        else {
+            self.playhead = 0;
+            self.invalidate_preview(false);
             return;
         };
         if duration.0 <= 0 {
-            self.preview = None;
-            self.preview_revision = self.preview_revision.wrapping_add(1);
+            self.playhead = 0;
+            self.invalidate_preview(true);
             return;
         }
+        self.playhead = self.playhead.clamp(0, duration.0);
+        let frame = Frame(self.playhead.min(duration.0 - 1));
+        if let Some(identity) = previous
+            && identity.frame == frame
+            && self.has_valid_preview(identity)
+        {
+            return;
+        }
+        let project = previous.map(|p| p.project.clone());
+        self.invalidate_preview(false);
         let Some(tools) = self.tools.clone() else {
             return;
         };
         let job = PreviewJob {
-            generation: self.generation.load(Ordering::Acquire),
+            generation,
             revision: self.revision,
             request: self.request,
-            project: self.project.clone(),
+            project: project.unwrap_or_else(|| Arc::new(self.project.clone())),
             base: self.base_dir.clone(),
             tools,
-            frame: Frame(self.playhead.min(duration.0 - 1)),
+            frame,
             cancel: CancelToken::default(),
         };
         self.preview_identity = Some(PreviewIdentity {
             generation: job.generation,
             revision: job.revision,
+            worker_revision: job.revision,
             request: job.request,
             frame: job.frame,
             cancel: job.cancel.clone(),
+            project: job.project.clone(),
+            duration,
+            base: job.base.clone(),
         });
-        self.preview_slot.0.lock().unwrap().pending = Some(job);
+        let mut slot = self.preview_slot.0.lock().unwrap();
+        slot.enqueue(job, self.preroll.is_some());
+        if self.exporting {
+            slot.pause_fill();
+        }
+        drop(slot);
         self.preview_slot.1.notify_one();
     }
-    fn has_valid_preview(&self) -> bool {
-        let Some(identity) = &self.preview_identity else {
-            return false;
-        };
-        let Ok(duration) = self.project.duration() else {
-            return false;
-        };
-        if duration.0 <= 0
-            || identity.generation != self.generation.load(Ordering::Acquire)
-            || identity.revision != self.revision
-            || identity.request != self.request
-            || identity.frame != Frame(self.playhead.min(duration.0 - 1))
-        {
-            return false;
-        }
+    /// Include results published between the UI's poll and its repaint decision.
+    pub(crate) fn preview_pending(&self) -> bool {
+        let slot = self.preview_slot.0.lock().unwrap();
+        !slot.stop
+            && (slot.pending.is_some()
+                || slot.active.as_ref().is_some_and(|c| !c.is_cancelled())
+                || slot.completed.is_some())
+    }
+    fn has_valid_preview(&self, identity: &PreviewIdentity) -> bool {
         // Synchronize with the worker's active -> completed transition so an
         // unpolled failure permits retry, while success keeps its identity.
         let slot = self.preview_slot.0.lock().unwrap();
@@ -416,7 +493,7 @@ impl Studio {
             && !slot.stop
             && !slot.completed.as_ref().is_some_and(|r| {
                 r.generation == identity.generation
-                    && r.revision == identity.revision
+                    && r.revision == identity.worker_revision
                     && r.request == identity.request
                     && r.result.is_err()
             })
@@ -436,6 +513,10 @@ impl Studio {
         self.saving = false;
     }
     fn changed(&mut self) {
+        self.advance_revision();
+        self.request_preview();
+    }
+    fn advance_revision(&mut self) {
         self.pending_chapters = None;
         self.cancel_relink();
         self.stop_playback();
@@ -443,19 +524,12 @@ impl Studio {
         self.revision = self.revision.wrapping_add(1);
         self.revision_clock.store(self.revision, Ordering::Release);
         self.remember_ids();
-        self.clamp();
+        self.clamp_selection();
         self.dirty = self.project != self.saved_project;
-        self.request_preview();
     }
-    fn clamp(&mut self) {
+    fn clamp_selection(&mut self) {
         self.clamp_extra();
-        if let Some(s) = &mut self.selected {
-            if let Some((t, _)) = self.project.find_clip(&s.clip) {
-                s.track = t.id.clone();
-            } else {
-                self.selected = None;
-            }
-        }
+        self.clamp_clips();
         if self.project.track(&self.selected_track).is_none() {
             self.selected_track = self
                 .project
@@ -464,15 +538,19 @@ impl Studio {
                 .map(|t| t.id.clone())
                 .unwrap_or_default();
         }
-        self.playhead = self
-            .playhead
-            .clamp(0, self.project.duration().map(|d| d.0).unwrap_or(0).max(0));
     }
     fn commit(&mut self, project: Project, message: &str) {
+        self.commit_at(project, message, self.playhead, Cut::Other);
+    }
+    fn commit_at(&mut self, project: Project, message: &str, playhead: i64, cut: Cut) {
         if project == self.project {
             return;
         }
-        let old = self.snapshot();
+        let picture = self.cut_picture(&project, playhead, cut);
+        let old = Snapshot {
+            cut,
+            ..self.snapshot()
+        };
         Self::push_history(&mut self.undo, old);
         self.redo.clear();
         if self.project.assets.iter().any(|(id, old)| {
@@ -484,18 +562,41 @@ impl Studio {
             self.invalidate_preview(true);
         }
         self.project = project;
-        self.changed();
+        self.playhead = playhead;
+        self.finish_edit(picture);
         self.status = message.into();
     }
+    fn finish_edit(&mut self, picture: Option<cut_preview::Picture>) {
+        self.advance_revision();
+        if let Some(picture) = picture {
+            self.keep_cut_picture(picture);
+        } else {
+            self.request_preview();
+        }
+    }
     pub fn edit(&mut self, edit: Edit) {
+        self.edit_at_playhead(edit, self.playhead);
+    }
+    fn edit_at_playhead(&mut self, edit: Edit, playhead: i64) {
+        let cut = Cut::for_edit(&edit);
+        let speed = matches!(edit, Edit::SetSpeed { .. });
         match timeline::apply(&self.project, edit) {
-            Ok(p) => self.commit(p, "Edited"),
+            Ok(p) => {
+                let before = self.revision;
+                self.commit_at(p, "Edited", playhead, cut);
+                if speed && before != self.revision {
+                    self.expect_seek();
+                }
+            }
             Err(e) => self.status = format!("Error: {e}"),
         }
     }
     pub fn undo(&mut self) {
         if let Some(old) = self.undo.pop() {
-            let current = self.snapshot();
+            let current = Snapshot {
+                cut: old.cut,
+                ..self.snapshot()
+            };
             Self::push_history(&mut self.redo, current);
             self.restore(old);
             self.status = "Undone".into();
@@ -503,7 +604,10 @@ impl Studio {
     }
     pub fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
-            let current = self.snapshot();
+            let current = Snapshot {
+                cut: next.cut,
+                ..self.snapshot()
+            };
             Self::push_history(&mut self.undo, current);
             self.restore(next);
             self.status = "Redone".into();
@@ -511,6 +615,7 @@ impl Studio {
     }
     pub fn select(&mut self, selection: Option<Selection>) {
         self.extra = None;
+        self.additional_clips.clear();
         self.selected = selection.filter(|s| {
             self.project
                 .track(&s.track)
@@ -521,47 +626,89 @@ impl Studio {
         }
     }
     pub fn copy(&mut self) {
-        if let Some(c) = self.selected_clip().cloned() {
-            let kind = self
-                .project
-                .track(&self.selected.as_ref().unwrap().track)
-                .unwrap()
-                .kind;
-            self.clipboard = Some(Clipboard { clip: c, kind });
-            self.status = "Clip copied".into();
+        if let Some(copied) = self.selected_clips() {
+            self.status = copied.message("copied");
+            self.clipboard = Some(copied);
+        } else {
+            self.status = "Error: select a timeline clip to copy".into();
         }
     }
     pub fn cut(&mut self) {
-        self.copy();
-        self.delete_selected(false);
-    }
-    pub fn paste(&mut self) {
-        let Some(mut copied) = self.clipboard.clone() else {
-            return;
-        };
-        if !self.can_paste() {
-            self.status = "Error: copied media is not in this document".into();
+        if !self.can_cut() {
+            self.status =
+                "Error: cut requires unlocked clips without transitions and no pending save".into();
             return;
         }
-        let Some(track) = self.project.track(&self.selected_track) else {
+        let Some(copied) = self.selected_clips() else {
+            self.status = "Error: select timeline clips to cut".into();
+            return;
+        };
+        let before = self.revision;
+        self.delete_selected(true);
+        if before != self.revision {
+            self.status = copied.message("cut");
+            self.clipboard = Some(copied);
+        }
+    }
+    pub fn paste(&mut self) {
+        self.paste_to_track(self.selected_track.clone());
+    }
+    // Keep the current track intact until commit captures it for Undo.
+    pub(crate) fn paste_to_track(&mut self, destination: String) {
+        let Some(copied) = &self.clipboard else {
+            self.status = "Error: clipboard is empty; copy or cut a timeline clip first".into();
+            return;
+        };
+        if self.saving {
+            self.status = "Error: wait for the project save to finish before pasting".into();
+            return;
+        }
+        if !self.can_paste() {
+            self.status = "Error: copied media is not in this document; copy another clip".into();
+            return;
+        }
+        let Some(track) = self.project.track(&destination) else {
             self.status = "Error: select a destination track".into();
             return;
         };
-        if track.kind != copied.kind {
-            self.status = "Error: clipboard track kind is incompatible".into();
+        if track.locked {
+            self.status = "Error: destination track is locked; unlock it before pasting".into();
             return;
         }
-        let track = track.id.clone();
-        copied.clip.id = self.allocate("clip");
-        copied.clip.start = Frame(self.playhead);
-        let id = copied.clip.id.clone();
+        if track.kind != copied.kind {
+            self.status =
+                "Error: clipboard track kind is incompatible; select a matching track".into();
+            return;
+        }
+        let at = Frame(self.playhead);
+        let needs_split = track
+            .clips
+            .iter()
+            .any(|clip| clip.start < at && clip.end().is_ok_and(|end| at < end));
+        let mut copied = copied.clone();
+        self.remember_ids();
+        for clip in &mut copied.clips {
+            clip.id = self.allocate_reserved("clip");
+        }
+        let primary = copied.clips[0].id.clone();
+        let others = copied.clips.iter().skip(1).map(|c| c.id.clone()).collect();
+        let split_id = needs_split.then(|| self.allocate_reserved("clip"));
+        let message = copied.message("pasted");
         let before = self.revision;
-        self.edit(Edit::Insert {
-            track: track.clone(),
-            clip: copied.clip,
+        self.edit(Edit::PasteClips {
+            track: destination.clone(),
+            at,
+            clips: copied.clips,
+            source_kind: copied.kind,
+            split_id,
         });
         if self.revision != before {
-            self.select(Some(Selection { track, clip: id }));
+            self.select(Some(Selection {
+                track: destination,
+                clip: primary,
+            }));
+            self.additional_clips = others;
+            self.status = message;
         }
     }
     pub fn append(&mut self, asset_id: AssetId) {
@@ -610,12 +757,11 @@ impl Studio {
         });
         if self.revision != before {
             self.selected_track = id;
-            self.selected = None;
-            self.extra = None;
+            self.select(None);
         }
     }
     pub fn split_selected(&mut self) {
-        let Some(c) = self.selected_clip() else {
+        let Some(c) = self.single_selected_clip() else {
             return;
         };
         let clip = c.id.clone();
@@ -627,15 +773,46 @@ impl Studio {
         });
     }
     pub fn delete_selected(&mut self, ripple: bool) {
-        if let Some(c) = self.selected_clip() {
-            self.edit(Edit::Remove {
-                clip: c.id.clone(),
-                ripple,
-            });
+        if self.saving || (!ripple && !self.additional_clips.is_empty()) {
+            return;
         }
+        let Some(selected) = &self.selected else {
+            return;
+        };
+        let Some(track) = self.project.track(&selected.track) else {
+            return;
+        };
+        // Each removed interval contributes only its portion before the original
+        // playhead. A head inside the deletion lands exactly on its new join.
+        let mut playhead = self.playhead;
+        let mut clips = Vec::with_capacity(self.selection_count());
+        for clip in track.clips.iter().filter(|c| self.is_selected(&c.id)) {
+            clips.push(clip.id.clone());
+            if ripple
+                && clip.start.0 < self.playhead
+                && let Ok(end) = clip.end()
+            {
+                playhead = playhead.saturating_sub(self.playhead.min(end.0) - clip.start.0);
+            }
+        }
+        if clips.len() != self.selection_count() {
+            return;
+        }
+        let edit = if clips.len() == 1 {
+            Edit::Remove {
+                clip: clips.pop().unwrap(),
+                ripple,
+            }
+        } else {
+            Edit::RippleDeleteClips {
+                track: selected.track.clone(),
+                clips,
+            }
+        };
+        self.edit_at_playhead(edit, playhead);
     }
     pub fn set_effects(&mut self, effects: Effects) {
-        if let Some(c) = self.selected_clip() {
+        if let Some(c) = self.single_selected_clip() {
             self.edit(Edit::SetEffects {
                 clip: c.id.clone(),
                 effects,
@@ -678,8 +855,7 @@ impl Studio {
         self.clipboard = None;
         self.project = Project::default();
         self.saved_project = self.project.clone();
-        self.selected = None;
-        self.extra = None;
+        self.select(None);
         self.selected_track = "track-1".into();
         self.playhead = 0;
         self.document_path = None;
@@ -691,10 +867,8 @@ impl Studio {
     pub fn seek(&mut self, frame: i64) {
         self.stop_playback();
         self.playhead = frame;
-        self.clamp();
-        if !self.has_valid_preview() {
-            self.request_preview();
-        }
+        self.schedule_preview(false);
+        self.expect_seek();
     }
     pub fn import(&mut self, path: PathBuf) {
         if self.saving {
@@ -874,6 +1048,7 @@ impl Studio {
             },
         ) {
             self.status = preparing;
+            self.preview_slot.0.lock().unwrap().pause_fill();
         } else {
             self.finish_export(
                 JobState::Failed,
@@ -947,24 +1122,46 @@ impl Studio {
             } else {
                 "Playback paused".into()
             };
+            if self.playing {
+                // A still requested by Pause must never replace a resumed image.
+                if self.preview_identity.is_some() {
+                    self.invalidate_preview(false);
+                }
+                self.preview_slot.0.lock().unwrap().pause_fill();
+            } else {
+                let (generation, revision) = self.gesture_stamp();
+                let target = self.project.duration().ok().and_then(|duration| {
+                    (duration.0 > 0).then(|| Frame(self.playhead.clamp(0, duration.0 - 1)))
+                });
+                if self.preview.is_none()
+                    || !target.is_some_and(|frame| {
+                        self.preview_snapshot == Some((generation, revision, frame))
+                    })
+                {
+                    // Play can cancel a seek or an edited still. Pausing before
+                    // its first image restores the current picture and position.
+                    self.schedule_preview(false);
+                }
+            }
             return;
         }
-        if self.project.duration().map(|d| d.0 <= 0).unwrap_or(true) {
+        if self.promote_preroll() {
+            self.preview_slot.0.lock().unwrap().pause_fill();
+            return;
+        }
+        let Some(duration) = self.project.duration().ok().filter(|d| d.0 > 0) else {
             self.status = "Error: timeline is empty".into();
             return;
-        }
+        };
         let Some(tools) = self.tools.clone() else {
             self.status = "Error: FFmpeg tools unavailable".into();
             return;
         };
-        self.invalidate_preview(false);
-        self.playback_request = self.playback_request.wrapping_add(1);
+        let request = self.playback_request.wrapping_add(1);
         let cancel = CancelToken::default();
-        self.playback_cancel = Some(cancel.clone());
         let paused = Arc::new(AtomicBool::new(false));
-        self.playback_paused = Some(paused.clone());
         let ticket = self.ticket();
-        let at = if self.playhead >= self.project.duration().unwrap().0 {
+        let at = if self.playhead >= duration.0 {
             Frame(0)
         } else {
             Frame(self.playhead)
@@ -976,27 +1173,35 @@ impl Studio {
                 base: self.base_dir.clone(),
                 tools,
                 at,
-                paused,
-                request: self.playback_request,
-                cancel,
+                paused: paused.clone(),
+                request,
+                cancel: cancel.clone(),
             },
         ) {
+            // Only an admitted start takes ownership of the monitor.
+            self.invalidate_preview(false);
+            self.preview_slot.0.lock().unwrap().pause_fill();
+            self.playhead = at.0;
+            self.playback_request = request;
+            self.playback_cancel = Some(cancel);
+            self.playback_paused = Some(paused);
             self.playing = true;
             self.status = "Starting playback".into();
-        } else {
-            self.stop_playback();
         }
     }
     pub fn stop_playback(&mut self) {
+        self.cancel_preroll();
         self.playback_request = self.playback_request.wrapping_add(1);
+        if let Some(paused) = self.playback_paused.take() {
+            // The worker may already be running while its handle is in transit.
+            paused.store(true, Ordering::Release);
+            self.status = "Playback stopped".into();
+        }
         if let Some(c) = self.playback_cancel.take() {
             c.cancel();
         }
         if let Some(h) = self.playback_handle.take() {
             h.cancel();
-        }
-        if self.playback_paused.take().is_some() {
-            self.status = "Playback stopped".into();
         }
         self.playing = false;
         self.audio_available = false;
@@ -1008,17 +1213,32 @@ impl Studio {
         let preview = self.preview_slot.0.lock().unwrap().completed.take();
         if let Some(r) = preview.filter(|r| {
             r.generation == self.generation.load(Ordering::Acquire)
-                && r.revision == self.revision
                 && r.request == self.request
+                && self.preview_identity.as_ref().is_some_and(|identity| {
+                    identity.request == r.request
+                        && identity.revision == self.revision
+                        && identity.worker_revision == r.revision
+                        && !identity.cancel.is_cancelled()
+                })
         }) {
             match r.result {
                 Ok(frame) => {
                     self.preview = Some(frame);
+                    self.preview_snapshot = self
+                        .preview_identity
+                        .as_ref()
+                        .map(|identity| (r.generation, identity.revision, identity.frame));
                     self.preview_revision = self.preview_revision.wrapping_add(1);
+                    self.prepare_seek();
                 }
                 Err(e) => {
                     if let Some(identity) = self.preview_identity.take() {
                         identity.cancel.cancel();
+                    }
+                    // A failed refresh at the same position must not make the
+                    // last good picture eligible for reuse by the next split.
+                    if self.preview_stamp() == Some(self.gesture_stamp()) {
+                        self.preview_snapshot = None;
                     }
                     self.status = format!("Error previewing: {e}");
                 }
@@ -1061,12 +1281,18 @@ impl Studio {
         }
         if let Some(h) = &mut self.playback_handle {
             // A terminal snapshot can race with pause. Keep the displayed frame frozen.
-            let s = h.poll();
+            let s = if self.playing {
+                h.poll()
+            } else {
+                h.poll_paused()
+            };
             if self.playing {
                 self.playhead = s.position.0;
                 self.audio_available = self.audio_status() == AudioStatus::Active;
                 if let Some(f) = s.frame {
                     self.preview = Some(f.image);
+                    let (generation, revision) = self.gesture_stamp();
+                    self.preview_snapshot = Some((generation, revision, f.index));
                     self.preview_revision = self.preview_revision.wrapping_add(1);
                 }
             }
@@ -1235,8 +1461,7 @@ impl Studio {
                     self.base_dir = opened.base;
                     self.document_path = Some(opened.path);
                     self.missing = opened.missing;
-                    self.selected = None;
-                    self.extra = None;
+                    self.select(None);
                     self.selected_track = self
                         .project
                         .tracks
@@ -1246,6 +1471,9 @@ impl Studio {
                     self.playhead = 0;
                     self.invalidate_preview(true);
                     self.changed();
+                    // Treat the initial still like a released seek. Only opted-in
+                    // clients prepare playback, after the preview succeeds.
+                    self.expect_seek();
                     self.status = if self.missing.is_empty() {
                         "Project opened".into()
                     } else {
@@ -1264,13 +1492,18 @@ impl Studio {
                 match result {
                     Ok(saved) => {
                         let cross_base = self.base_dir != saved.base;
-                        if self.project.assets.iter().any(|(id, old)| {
-                            saved
-                                .project
-                                .assets
-                                .get(id)
-                                .is_none_or(|new| old.path != new.path)
-                        }) {
+                        // Same-base saves can normalize paths (./clip.mp4 -> clip.mp4).
+                        // Playback owns the displayed frame even while paused or starting.
+                        let refresh_preview = cross_base || self.playback_paused.is_none();
+                        if refresh_preview
+                            && self.project.assets.iter().any(|(id, old)| {
+                                saved
+                                    .project
+                                    .assets
+                                    .get(id)
+                                    .is_none_or(|new| old.path != new.path)
+                            })
+                        {
                             self.invalidate_preview(true);
                         }
                         self.project = saved.project;
@@ -1285,7 +1518,9 @@ impl Studio {
                             self.invalidate_generation();
                         }
                         self.dirty = false;
-                        self.request_preview();
+                        if refresh_preview {
+                            self.request_preview();
+                        }
                         self.status = if cross_base {
                             "Project saved in a different base; history and clipboard cleared"
                                 .into()
@@ -1353,6 +1588,27 @@ impl Drop for Studio {
         self.preview_slot.1.notify_one();
         self.sender.take();
     }
+}
+
+#[test]
+fn preview_repaint_covers_active_and_unpolled_work_only() {
+    let mut studio = Studio::new(None, ".".into());
+    assert!(!studio.preview_pending());
+    let cancel = CancelToken::default();
+    studio.preview_slot.0.lock().unwrap().active = Some(cancel.clone());
+    assert!(studio.preview_pending());
+    cancel.cancel();
+    assert!(!studio.preview_pending());
+    // A result published after poll must still trigger the next pass.
+    studio.preview_slot.0.lock().unwrap().completed = Some(PreviewReply {
+        generation: 0,
+        revision: 0,
+        request: 0,
+        result: Err("obsolete".into()),
+    });
+    assert!(studio.preview_pending());
+    studio.poll();
+    assert!(!studio.preview_pending());
 }
 
 #[cfg(test)]

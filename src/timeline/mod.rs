@@ -335,9 +335,43 @@ pub enum Edit {
         track: String,
         clip: Clip,
     },
+    /// Insert at `clip.start`, filling the available gap before rippling the
+    /// destination. `split_id` is required only when splitting a straddling clip.
+    Paste {
+        track: String,
+        clip: Clip,
+        source_kind: TrackKind,
+        split_id: Option<String>,
+    },
+    /// Insert a sequence contiguously in the given order, making room just once.
+    PasteClips {
+        track: String,
+        at: Frame,
+        clips: Vec<Clip>,
+        source_kind: TrackKind,
+        split_id: Option<String>,
+    },
+    /// Lift a selection from one track without shifting any other clips.
+    LiftClips {
+        track: String,
+        clips: Vec<String>,
+    },
+    /// Remove a selection from one track and close only the removed intervals.
+    RippleDeleteClips {
+        track: String,
+        clips: Vec<String>,
+    },
     Move {
         clip: String,
         track: String,
+        start: Frame,
+    },
+    /// Move a selection rigidly, with its earliest clip at `start`. A drop
+    /// at the origin can insert the group before occupied material.
+    MoveClips {
+        track: String,
+        clips: Vec<String>,
+        destination: String,
         start: Frame,
     },
     Split {
@@ -349,6 +383,14 @@ pub enum Edit {
         clip: String,
         track_id: String,
         audio_id: String,
+    },
+    /// Keep the video clips in place and route their sound to an existing
+    /// audio track. Each pair names a source clip and a fresh audio clip.
+    DetachAudioToTrack {
+        track: String,
+        clips: Vec<(String, String)>,
+        destination: String,
+        start: Frame,
     },
     Trim {
         clip: String,

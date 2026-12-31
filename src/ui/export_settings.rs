@@ -12,88 +12,132 @@ use crate::{
         capabilities::{EncoderProbeEvent, EncoderProbeHandle, start_encoder_probe},
         project_for_export,
     },
+    studio::JobRecord,
     timeline::{AssetId, Profile, profile_can_change_frame_rate, profile_from_source},
 };
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
+
+pub(super) const ENCODING_HINT: &str = "NVENC uses GPU decoding and scaling for compatible cuts. Effects, compositing and audio can still use CPU.";
+
+pub(super) const SOURCE_LOSSLESS_HINT: &str = "At native size and FPS, integer speeds 1×–16× preserve the selected source frames. Use continuous cuts from compatible 8-bit MP4 without resizing, visual effects or captions. Unchanged full-length stereo 48 kHz AAC can be copied. Speed changes and other audio edits re-encode audio as AAC at the selected bitrate.";
+
+pub(super) fn encoder_label(settings: &ExportSettings) -> String {
+    let backend = match settings.backend {
+        EncodingBackend::Cpu => "CPU",
+        EncodingBackend::Nvenc => "NVIDIA NVENC (GPU)",
+        EncodingBackend::Qsv => "Intel QSV",
+        EncodingBackend::Amf => "AMD AMF",
+    };
+    match settings.encoder_name() {
+        "" => format!("{backend} · unsupported codec"),
+        name => format!("{backend} · {name}"),
+    }
+}
+
 pub(super) struct ExportUi {
+    job_encoders: HashMap<u64, String>,
     tools: Option<Toolchain>,
     probe: Option<EncoderProbeHandle>,
     checked: Vec<(VideoCodec, EncodingBackend, bool, String)>,
-    checking: bool,
+    finished: Option<Instant>,
     error: Option<String>,
     pub last_settings: ExportSettings,
-    #[cfg(test)]
-    test_events: Option<std::sync::mpsc::Receiver<EncoderProbeEvent>>,
 }
 impl ExportUi {
     pub fn new(tools: Option<Toolchain>) -> Self {
-        Self {
+        let mut ui = Self {
+            job_encoders: HashMap::new(),
             tools,
             probe: None,
             checked: vec![],
-            checking: false,
+            finished: None,
             error: None,
             last_settings: ExportSettings::default(),
-            #[cfg(test)]
-            test_events: None,
+        };
+        // The toolchain belongs to this app session. Start the bounded checks
+        // off the UI thread while the user opens and edits the project.
+        ui.start_checks();
+        ui
+    }
+    // JobRecord exposes a message, not typed settings. Capture the encoder only
+    // when Studio issues a new job ID, even at the bounded history limit.
+    fn record_job(&mut self, previous: Option<u64>, jobs: &[JobRecord], encoder: String) {
+        if let Some(job) = jobs.last()
+            && Some(job.id) != previous
+        {
+            self.job_encoders.retain(|id, _| *id >= jobs[0].id);
+            self.job_encoders.insert(job.id, encoder);
         }
     }
-    pub fn refresh(&mut self) {
-        self.probe = None; // Drop requests cancellation; the worker reaps asynchronously.
-        self.checked.clear();
-        self.error = None;
-        self.checking = false;
-        #[cfg(test)]
-        {
-            self.test_events = None;
+    pub(super) fn job_encoder(&self, id: u64) -> Option<&str> {
+        self.job_encoders.get(&id).map(String::as_str)
+    }
+    pub fn open(&mut self) {
+        // Don't cancel an in-flight check on reopening, or keep an all-failed
+        // startup result forever after a driver or session was temporarily busy.
+        if self.probe.is_none() && self.tools.is_some() && self.needs_check() {
+            self.start_checks();
         }
+    }
+    fn needs_check(&self) -> bool {
+        let Some(finished) = self.finished else {
+            return true;
+        };
+        let nvidia = |available| {
+            self.checked
+                .iter()
+                .any(|(_, b, ok, _)| *b == EncodingBackend::Nvenc && *ok == available)
+        };
+        finished.elapsed() >= Duration::from_secs(15)
+            && (!self.checked.iter().any(|(_, _, ok, _)| *ok)
+                || (nvidia(true) && nvidia(false))
+                || !self.available(self.last_settings.video_codec, self.last_settings.backend))
+    }
+    fn start_checks(&mut self) {
+        self.finished = None;
+        self.error = None;
         let Some(tools) = self.tools.clone() else {
             self.error =
                 Some("FFmpeg tools unavailable; runtime hardware checks cannot run.".into());
             return;
         };
         match start_encoder_probe(tools) {
-            Ok(probe) => {
-                self.probe = Some(probe);
-                self.checking = true;
-            }
+            Ok(probe) => self.probe = Some(probe),
             Err(error) => self.error = Some(error.to_string()),
         }
     }
-    fn accept(&mut self, event: EncoderProbeEvent) {
-        match event {
-            EncoderProbeEvent::Checked {
-                codec,
-                backend,
-                available,
-                detail,
-            } => {
-                self.checked
-                    .retain(|(c, b, _, _)| *c != codec || *b != backend);
-                self.checked.push((codec, backend, available, detail));
-            }
-            EncoderProbeEvent::Finished => self.checking = false,
-        }
-    }
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let events = self
-            .probe
-            .as_ref()
-            .map(|p| p.events.try_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
-        #[cfg(test)]
-        let events = {
-            let mut events = events;
-            if let Some(rx) = &self.test_events {
-                events.extend(rx.try_iter());
+        while let Some(probe) = &self.probe {
+            match probe.events.try_recv() {
+                Ok(EncoderProbeEvent::Checked {
+                    codec,
+                    backend,
+                    available,
+                    detail,
+                }) => {
+                    self.checked
+                        .retain(|(c, b, _, _)| *c != codec || *b != backend);
+                    self.checked.push((codec, backend, available, detail));
+                }
+                Ok(EncoderProbeEvent::Finished) => {
+                    self.probe = None;
+                    self.finished = Some(Instant::now());
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.probe = None;
+                    self.error =
+                        Some("Encoder checks interrupted. Refresh encoders to retry.".into());
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                    break;
+                }
             }
-            events
-        };
-        for event in events {
-            self.accept(event);
-        }
-        if self.checking {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
     fn available(&self, codec: VideoCodec, backend: EncodingBackend) -> bool {
@@ -108,22 +152,21 @@ impl ExportUi {
             .iter()
             .find(|(c, b, _, _)| *c == codec && *b == backend)
             .map(|(_, _, _, d)| d.as_str())
-            .unwrap_or(if self.checking {
+            .unwrap_or(if self.probe.is_some() {
                 "Checking runtime initialization..."
             } else {
                 "Not checked / unavailable"
             })
     }
-    pub fn close(&mut self) {
-        self.probe = None;
-        self.checking = false;
-    }
     #[cfg(test)]
     pub fn set_test_events(&mut self, events: std::sync::mpsc::Receiver<EncoderProbeEvent>) {
-        self.probe = None;
+        self.probe = Some(EncoderProbeHandle {
+            cancel: Default::default(),
+            events,
+        });
+        self.error = None;
+        self.finished = None;
         self.checked.clear();
-        self.checking = true;
-        self.test_events = Some(events);
     }
 }
 pub(super) enum ExportDialogAction {
@@ -132,6 +175,23 @@ pub(super) enum ExportDialogAction {
     Profile,
 }
 impl DesktopApp {
+    pub(super) fn submit_video_export(
+        &mut self,
+        path: PathBuf,
+        settings: ExportSettings,
+        resolution: ExportResolution,
+    ) {
+        let previous = self.studio.jobs.last().map(|job| job.id);
+        let encoder = encoder_label(&settings);
+        // Release any outstanding test session before dispatch. Keep completed
+        // pairs available while remaining checks resume on the next open.
+        self.export_ui.probe = None;
+        self.studio
+            .export_with_resolution(path, settings, resolution);
+        self.export_ui
+            .record_job(previous, &self.studio.jobs, encoder);
+        self.show_jobs = true;
+    }
     /// A captured draft never follows live bin/timeline selection.
     pub(super) fn export_resolution_profile(
         &self,
@@ -254,7 +314,7 @@ Err(reason) => { ui.colored_label(AMBER, reason); }
                         if codec == VideoCodec::Vp9 {
                             settings.backend = EncodingBackend::Cpu;
                         }
-                        if settings.quality == ExportQuality::Lossless {
+                        if settings.quality == ExportQuality::Lossless && !settings.source_lossless() {
                             settings.quality = ExportQuality::High;
                         }
                     }
@@ -287,16 +347,23 @@ Err(reason) => { ui.colored_label(AMBER, reason); }
                     .clicked()
                 {
                     settings.backend = backend;
+                    if settings.quality == ExportQuality::Lossless && settings.video_codec != VideoCodec::Ffv1 && !settings.source_lossless() {
+                        settings.quality = ExportQuality::High;
+                    }
                 }
             }
         });
+        ui.strong(format!("Selected video encoder: {}", encoder_label(settings)));
+        ui.small(ENCODING_HINT);
         ui.horizontal_wrapped(|ui| {
-            if self.export_ui.checking {
+            let checking = self.export_ui.probe.is_some();
+            if checking {
                 ui.spinner();
                 ui.label("Checking runtime encoder initialization...");
             }
-            if ui.small_button("Refresh encoders").clicked() {
-                self.export_ui.refresh();
+            if ui.add_enabled(!checking, egui::Button::new("Refresh encoders").small()).clicked() {
+                self.export_ui.checked.clear();
+                self.export_ui.start_checks();
             }
         });
         if let Some(error) = &self.export_ui.error {
@@ -307,7 +374,7 @@ Err(reason) => { ui.colored_label(AMBER, reason); }
                 .export_ui
                 .available(settings.video_codec, settings.backend)
         {
-            ui.colored_label(AMBER,"Selected hardware encoder is not usable. Choose explicitly; there is no automatic CPU fallback.");
+            ui.colored_label(AMBER,"Selected hardware encoder not verified for this codec. There is no automatic CPU fallback.");
             ui.colored_label(
                 AMBER,
                 self.export_ui
@@ -315,7 +382,8 @@ Err(reason) => { ui.colored_label(AMBER, reason); }
             );
         }
         egui::CollapsingHeader::new("Encoder diagnostics").show(ui,|ui| {
-ui.small("Compiled encoder names alone do not prove a working driver/device. GPU accelerates encoding only.");
+ui.small("These checks test encoder startup. GPU decoding depends on the source and timeline.");
+ui.small("Results are kept for this session. Refresh after a driver or device change.");
 for (codec,backend,available,detail) in &self.export_ui.checked {
 ui.small(format!("{codec:?} / {backend:?}: {} — {detail}",if *available {"initialized"} else {"unavailable"}));
 }
@@ -334,6 +402,9 @@ ui.small(format!("{codec:?} / {backend:?}: {} — {detail}",if *available {"init
                 ] {
                     ui.selectable_value(&mut settings.quality, q, label);
                 }
+                if settings.backend == EncodingBackend::Nvenc && settings.video_codec == VideoCodec::H264 {
+                    ui.selectable_value(&mut settings.quality, ExportQuality::Lossless, "Source lossless");
+                }
                 let custom = matches!(settings.quality, ExportQuality::Quantizer(_));
                 if ui.selectable_label(custom, "Custom quantizer").clicked() {
                     settings.quality =
@@ -343,12 +414,17 @@ ui.small(format!("{codec:?} / {backend:?}: {} — {detail}",if *available {"init
             if let ExportQuality::Quantizer(value) = &mut settings.quality {
                 ui.add(egui::Slider::new(value, 0..=51).text("Quantizer (lower = better)"));
             }
+            if settings.source_lossless() {
+                ui.colored_label(AMBER, "Lossless H.264 video · large files · limited player support");
+                ui.small(SOURCE_LOSSLESS_HINT);
+            } else {
             ui.small(match settings.backend {
 EncodingBackend::Cpu => "CPU uses CRF. Visually lossless is a quality target, not mathematical losslessness.",
 EncodingBackend::Nvenc => "NVENC uses constant QP (High: QP 18). QP and CPU CRF values are not cross-encoder equivalents.",
 EncodingBackend::Qsv => "QSV uses ICQ. ICQ and CRF/QP values are not cross-encoder equivalents.",
 EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encoder equivalents.",
 });
+            }
             ui.add(
                 egui::Slider::new(&mut settings.audio_bitrate_kbps, 32..=512).text("Audio kb/s"),
             );
@@ -359,18 +435,17 @@ EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encode
             "Current project: {} × {} · {}/{} fps · stereo 48 kHz",
             p.width, p.height, p.frame_rate.num, p.frame_rate.den
         ));
-        ui.small("Quality cannot restore detail lost to scaling/frame conversion or guarantee exact original-source quality. Mixed sources use the chosen export geometry and current project FPS.");
-        if self
-            .studio
-            .project
-            .assets
-            .values()
-            .filter_map(|a| a.video.as_ref())
-            .any(|v| v.width != p.width || v.height != p.height || v.frame_rate != p.frame_rate)
+        ui.small("Monitor proxies are preview only. Export reads the original files and uses the output size shown above and the project FPS.");
+        if let Ok(output) = self.export_resolution_profile(resolution, candidates, stamp)
+            && self.studio.project.tracks.iter()
+                .filter(|track| !track.hidden && track.kind == crate::timeline::TrackKind::Video)
+                .flat_map(|track| &track.clips)
+                .filter_map(|clip| self.studio.project.assets.get(&clip.asset_id)?.video.as_ref())
+            .any(|v| v.width != output.width || v.height != output.height || v.frame_rate != output.frame_rate)
         {
             ui.colored_label(
                 AMBER,
-                "Source/profile mismatch: output may resize or frame-convert sources.",
+                "A timeline source differs from the output size or FPS. Source lossless requires a match.",
             );
         }
         if ui.link("Review project profile...").clicked() {
@@ -407,12 +482,7 @@ EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encode
                     return;
                 };
                 self.export_ui.last_settings = settings.clone();
-                self.studio.export_with_resolution(
-                    PathBuf::from(path.as_str()),
-                    settings.clone(),
-                    chosen,
-                );
-                self.show_jobs = true;
+                self.submit_video_export(PathBuf::from(path.as_str()), settings.clone(), chosen);
                 action = ExportDialogAction::Close;
             }
         });
@@ -498,5 +568,102 @@ EncodingBackend::Amf => "AMF uses QP. QP and CRF/ICQ values are not cross-encode
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_probes_end_and_negative_results_can_expire() {
+        let mut ui = ExportUi::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.set_test_events(rx);
+        drop(tx);
+        ui.poll(&egui::Context::default());
+        assert!(ui.probe.is_none() && ui.error.is_some() && ui.needs_check());
+        ui.checked.push((
+            VideoCodec::H264,
+            EncodingBackend::Nvenc,
+            false,
+            "busy".into(),
+        ));
+        ui.finished = Some(Instant::now());
+        assert!(!ui.needs_check());
+        ui.finished = Some(Instant::now() - Duration::from_secs(16));
+        assert!(ui.needs_check());
+        ui.checked[0].2 = true;
+        assert!(!ui.needs_check());
+        assert!(!ui.available(VideoCodec::Hevc, EncodingBackend::Nvenc));
+        ui.checked.push((
+            VideoCodec::Hevc,
+            EncodingBackend::Nvenc,
+            false,
+            "driver busy".into(),
+        ));
+        assert!(
+            ui.needs_check(),
+            "recover if just one of the two NVIDIA checks failed"
+        );
+        ui.checked.pop();
+        ui.last_settings.video_codec = VideoCodec::Hevc;
+        ui.last_settings.backend = EncodingBackend::Nvenc;
+        assert!(ui.needs_check());
+    }
+
+    #[test]
+    fn rejected_export_cannot_relabel_previous_job_and_old_jobs_are_pruned() {
+        let mut ui = ExportUi::new(None);
+        let mut jobs = [JobRecord {
+            id: 12,
+            destination: "out.mp4".into(),
+            state: crate::studio::JobState::Failed,
+            progress: 0.0,
+            message: "could not initialize".into(),
+        }];
+        ui.record_job(None, &jobs, "NVENC".into());
+        ui.record_job(Some(12), &jobs, "CPU".into());
+        assert_eq!(ui.job_encoder(12), Some("NVENC"));
+        jobs[0].id = 15;
+        ui.record_job(Some(12), &jobs, "CPU".into());
+        assert_eq!(ui.job_encoder(12), None);
+        assert_eq!(ui.job_encoder(15), Some("CPU"));
+    }
+
+    #[test]
+    fn encoder_labels_match_the_video_encoder_passed_to_ffmpeg() {
+        for (codec, backend, label) in [
+            (VideoCodec::H264, EncodingBackend::Cpu, "CPU · libx264"),
+            (VideoCodec::Hevc, EncodingBackend::Cpu, "CPU · libx265"),
+            (
+                VideoCodec::H264,
+                EncodingBackend::Nvenc,
+                "NVIDIA NVENC (GPU) · h264_nvenc",
+            ),
+            (
+                VideoCodec::Hevc,
+                EncodingBackend::Nvenc,
+                "NVIDIA NVENC (GPU) · hevc_nvenc",
+            ),
+            (
+                VideoCodec::H264,
+                EncodingBackend::Qsv,
+                "Intel QSV · h264_qsv",
+            ),
+            (VideoCodec::Hevc, EncodingBackend::Amf, "AMD AMF · hevc_amf"),
+        ] {
+            let settings = ExportSettings {
+                video_codec: codec,
+                backend,
+                ..Default::default()
+            };
+            assert_eq!(encoder_label(&settings), label);
+            let args = settings.video_args().unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-c:v" && label.ends_with(pair[1].to_str().unwrap()))
+            );
+        }
     }
 }

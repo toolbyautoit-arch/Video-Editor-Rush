@@ -1,0 +1,4 @@
+# python -B scripts/bench/session.py after --script scripts/bench/scenarios/match-after-play.txt --screenshot target/compare/final-after-play.png
+# Fresh 20-cut session, 1920x1080. Check visible color bars above/below the marker: a blank or faded strip can decode as frame 0.
+# No setup seek. Report play[0] (first Space after load) separately from play[1:3] (resume attempts). Do not pool. Check initial_frame=0, setup=[], before vs paused_frame and advancing marker IDs. Keep timeouts.
+display.py --pid PID --display 458 405 965 --ruler 156 54 788 --seconds 17 --seeks 0 --plays 3 --play-seconds 2 --steps 0 --timeout-ms 1250 --settle-ms 170 --delay 0 --out target/compare/final-after-play.json

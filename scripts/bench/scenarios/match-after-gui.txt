@@ -1,0 +1,4 @@
+# python -B scripts/bench/session.py after --script scripts/bench/scenarios/match-after-gui.txt --screenshot target/compare/final-after-gui.png
+# Fresh 20-cut session, 1920x1080. Check visible color bars above/below the marker: a blank or faded strip can decode as frame 0.
+# Optional historical control: 12 seeks, 10 steps, then 3 plays reset to 1 s each. Post-seek starts, NOT first play or resumes.
+display.py --pid PID --display 458 405 965 --ruler 156 54 788 --seconds 17 --seeks 12 --plays 3 --play-seconds 2 --steps 10 --start 1 --timeout-ms 1250 --settle-ms 170 --delay 0 --out target/compare/final-after-gui.json

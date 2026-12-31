@@ -1,6 +1,12 @@
-//! Clicked-track actions. Only the menu is timeline state; confirmation belongs to Dialog.
+//! Clicked track/clip actions. Only the menu is timeline state; confirmation belongs to Dialog.
 use super::{AMBER, DesktopApp, Dialog, egui};
-use crate::{studio::TrackPlacement, timeline::TrackKind};
+use crate::{
+    studio::{Selection, TrackPlacement},
+    timeline::TrackKind,
+};
+
+#[path = "clip_context.rs"]
+mod clip_context;
 
 #[derive(Clone)]
 pub(super) struct TrackRemovalDraft {
@@ -9,8 +15,17 @@ pub(super) struct TrackRemovalDraft {
     pub(super) clip_count: usize,
     pub(super) stamp: (u64, u64),
 }
+struct ClipDraft {
+    selection: Selection,
+    frame: i64,
+    stamp: (u64, u64),
+}
+enum ContextTarget {
+    Track(TrackRemovalDraft),
+    Clip(ClipDraft),
+}
 pub(super) struct TrackContextMenu {
-    draft: TrackRemovalDraft,
+    target: ContextTarget,
     position: egui::Pos2,
 }
 #[derive(Clone, Copy)]
@@ -49,13 +64,43 @@ impl DesktopApp {
             return;
         };
         self.timeline.track_context = Some(TrackContextMenu {
-            draft: TrackRemovalDraft {
+            target: ContextTarget::Track(TrackRemovalDraft {
                 track: id.into(),
                 name: track.name.clone(),
                 clip_count: track.clips.len(),
                 stamp: self.studio.gesture_stamp(),
-            },
+            }),
             position,
+        });
+    }
+    pub(super) fn open_clip_context(
+        &mut self,
+        track: &str,
+        clip: &str,
+        frame: i64,
+        pos: egui::Pos2,
+        ctx: &egui::Context,
+    ) {
+        if !self.track_context_available(ctx)
+            || !self
+                .studio
+                .project
+                .track(track)
+                .is_some_and(|t| t.clips.iter().any(|c| c.id == clip))
+        {
+            return;
+        }
+        // Opening or dismissing the menu must not seek or change selection.
+        self.timeline.track_context = Some(TrackContextMenu {
+            target: ContextTarget::Clip(ClipDraft {
+                selection: Selection {
+                    track: track.into(),
+                    clip: clip.into(),
+                },
+                frame,
+                stamp: self.studio.gesture_stamp(),
+            }),
+            position: pos,
         });
     }
     fn dispatch_track_context(
@@ -96,32 +141,31 @@ impl DesktopApp {
         let Some(menu) = self.timeline.track_context.take() else {
             return;
         };
-        // Raw Escape survives generic shortcut consumption, including same-frame release.
-        let escape = ui.input(|i| {
-            i.raw.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: egui::Key::Escape,
-                        pressed: true,
-                        ..
-                    }
-                )
-            })
+        // Raw events survive shortcut consumption. Cancellation wins even if a
+        // button release arrived in the same frame.
+        let cancelled = ui.input(|i| {
+            !i.focused
+                || i.raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::WindowFocused(false)
+                            | egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                })
         });
-        if escape || !self.track_context_available(ui.ctx()) {
+        if cancelled || !self.track_context_available(ui.ctx()) {
             return;
         }
-        let fresh = self.track_context_fresh(&menu.draft);
-        let unlocked = self
-            .studio
-            .project
-            .track(&menu.draft.track)
-            .is_some_and(|t| !t.locked);
         let mut open = true;
-        let mut chosen = None;
         egui::Popup::new(
-            egui::Id::new("media-track-context"),
+            egui::Id::new(match &menu.target {
+                ContextTarget::Track(_) => "media-track-context",
+                ContextTarget::Clip(_) => "media-clip-context",
+            }),
             ui.ctx().clone(),
             menu.position,
             ui.layer_id(),
@@ -129,6 +173,16 @@ impl DesktopApp {
         .kind(egui::PopupKind::Menu)
         .open_bool(&mut open)
         .show(|ui| {
+            let draft = match &menu.target {
+                ContextTarget::Clip(draft) => return self.clip_context_actions_ui(ui, draft),
+                ContextTarget::Track(draft) => draft,
+            };
+            let fresh = self.track_context_fresh(draft);
+            let unlocked = self
+                .studio
+                .project
+                .track(&draft.track)
+                .is_some_and(|t| !t.locked);
             for (label, kind, placement) in [
                 (
                     "Insert Video Track Above",
@@ -152,8 +206,13 @@ impl DesktopApp {
                 ),
             ] {
                 if ui.add_enabled(fresh, egui::Button::new(label)).clicked() {
-                    chosen = Some(TrackAction::Insert(kind, placement));
                     ui.close();
+                    self.dispatch_track_context(
+                        draft,
+                        TrackAction::Insert(kind, placement),
+                        ui.ctx(),
+                    );
+                    return;
                 }
             }
             ui.separator();
@@ -161,8 +220,8 @@ impl DesktopApp {
                 .add_enabled(fresh && unlocked, egui::Button::new("Remove Track…"))
                 .clicked()
             {
-                chosen = Some(TrackAction::Remove);
                 ui.close();
+                self.dispatch_track_context(draft, TrackAction::Remove, ui.ctx());
             }
             if !fresh {
                 ui.colored_label(AMBER, "Timeline changed; reopen this menu.");
@@ -170,9 +229,7 @@ impl DesktopApp {
                 ui.small("Unlock the track to remove it.");
             }
         });
-        if let Some(action) = chosen {
-            self.dispatch_track_context(&menu.draft, action, ui.ctx());
-        } else if open {
+        if open {
             self.timeline.track_context = Some(menu);
         }
     }

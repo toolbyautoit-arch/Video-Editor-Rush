@@ -6,13 +6,15 @@ use super::{
 };
 use crate::{
     studio::Selection,
-    timeline::{Clip, Edit, Frame, Project, SourceFrame, TrackKind},
+    timeline::{Clip, Edit, Frame, Project, SourceFrame, SubtitleTrack, Track, TrackKind},
 };
 #[path = "caption_gestures.rs"]
 pub(super) mod caption_gestures;
 use caption_gestures::CaptionDragSession;
 #[path = "timeline_follow.rs"]
 mod follow;
+#[path = "track_drag.rs"]
+mod track_drag;
 use follow::{FollowState, Measurement, reveal_x};
 
 #[cfg(test)]
@@ -25,6 +27,99 @@ const DIVIDER: Color32 = Color32::from_rgb(51, 56, 69);
 const HEADER: f32 = 148.0;
 const RULER: f32 = 27.0;
 const ROW: f32 = 55.0;
+
+fn media_track_at(project: &Project, row: usize) -> Option<&Track> {
+    project.tracks.iter().rev().nth(row)
+}
+
+// Subtitle headers can edit the project. Preserve their row order and widget IDs,
+// but only copy cues that can paint or receive a press in this viewport.
+fn visible_subtitles(
+    tracks: &[SubtitleTrack],
+    g: TimelineGeometry,
+    top: f32,
+    bounds: egui::Rect,
+) -> Vec<SubtitleTrack> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let y = top + (tracks.len() - 1 - index) as f32 * ROW;
+            let mut row = SubtitleTrack {
+                id: track.id.clone(),
+                name: track.name.clone(),
+                hidden: track.hidden,
+                locked: track.locked,
+                cues: Vec::new(),
+            };
+            if y + ROW >= bounds.top() && y <= bounds.bottom() {
+                row.cues.extend(
+                    track
+                        .cues
+                        .iter()
+                        .filter(|cue| {
+                            g.x(cue.start.0) <= bounds.right() && g.x(cue.end.0) >= bounds.left()
+                        })
+                        .cloned(),
+                );
+            }
+            row
+        })
+        .collect()
+}
+
+fn clip_context_hit(rect: egui::Rect, pos: egui::Pos2) -> bool {
+    (rect.left()..rect.right()).contains(&pos.x) && (rect.top()..rect.bottom()).contains(&pos.y)
+}
+
+#[test]
+fn clip_context_hits_exclude_neighboring_trim_handles() {
+    let left = egui::Rect::from_min_max(egui::pos2(0.0, 5.0), egui::pos2(90.0, 50.0));
+    let right = left.translate(egui::vec2(90.0, 0.0));
+    let hit = |x| [left, right].map(|rect| clip_context_hit(rect, egui::pos2(x, 25.0)));
+    assert_eq!(hit(-1.0), [false, false]);
+    assert_eq!(hit(89.0), [true, false]);
+    assert_eq!(hit(90.0), [false, true]);
+    assert_eq!(hit(180.0), [false, false]);
+    assert!(!clip_context_hit(left, egui::pos2(89.0, 50.0)));
+}
+
+#[test]
+fn timeline_only_paints_labels_for_visible_clips_and_cues() {
+    let mut app = crate::ui::tests::populated();
+    app.studio.add_subtitle_track();
+    let track = app.studio.project.subtitle_tracks[0].id.clone();
+    app.studio.add_subtitle(&track);
+    let ctx = egui::Context::default();
+    for (start, expected) in [(30, 2), (4000, 0)] {
+        app.studio.edit(Edit::Move {
+            clip: "test-clip".into(),
+            track: "track-1".into(),
+            start: Frame(start),
+        });
+        let cue = &mut app.studio.project.subtitle_tracks[0].cues[0];
+        cue.text = "test caption".into();
+        cue.start = Frame(start);
+        cue.end = Frame(start + 90);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.timeline_ui(ui));
+            },
+        );
+        let labels = output.shapes.iter().filter(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "clip.mp4" | "test caption"))
+        });
+        assert_eq!(labels.count(), expected, "start frame {start}");
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum DragKind {
     Move,
@@ -32,18 +127,145 @@ pub(super) enum DragKind {
     Right,
 }
 pub(super) struct DragSession {
+    delta: i64,
+    origin: DragOrigin,
+}
+
+enum DragOrigin {
+    Clip(Box<ClipDrag>),
+    // A selection gesture or a blocked group move must not start a scrub.
+    Selection,
+    // The shared drag slot is the cancellation token for the egui header preview.
+    Header,
+}
+
+impl DragSession {
+    fn is_header(&self) -> bool {
+        matches!(self.origin, DragOrigin::Header)
+    }
+
+    fn moving_clip(&self) -> bool {
+        matches!(&self.origin, DragOrigin::Clip(d) if d.active && matches!(d.kind, DragKind::Move))
+    }
+}
+
+struct ClipDrag {
     project: Project,
     clip: Clip,
+    // Chronological, including offscreen clips. Empty for a single clip.
+    group: Vec<DragMember>,
     track: String,
     kind: DragKind,
     pointer_frame: i64,
-    delta: i64,
     destination: String,
+    move_targets: Option<MoveTargets>,
     active: bool,
+}
+
+struct DragMember {
+    id: String,
+    start: i64,
+    end: i64,
+}
+
+/// Indexed like the press-time project. Build once on the first snapped move,
+/// not for clicks, trims or every pointer update. Never sort the actual clips.
+struct MoveTargets {
+    tracks: Vec<Vec<(i64, i64)>>,
+}
+
+impl MoveTargets {
+    fn new(project: &Project, moving: &str, group: &[DragMember]) -> Self {
+        let ids: std::collections::HashSet<_> = group.iter().map(|m| m.id.as_str()).collect();
+        let tracks = project
+            .tracks
+            .iter()
+            .map(|track| {
+                let mut intervals: Vec<_> = track
+                    .clips
+                    .iter()
+                    .filter(|c| c.id != moving && !ids.contains(c.id.as_str()))
+                    .filter_map(|c| Some((c.start.0, c.end().ok()?.0)))
+                    .collect();
+                intervals.sort_unstable();
+                intervals
+            })
+            .collect();
+        Self { tracks }
+    }
+
+    fn other_edges(&self, dest: usize) -> impl Iterator<Item = i64> + '_ {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| *i != dest)
+            .flat_map(|(_, clips)| clips.iter().flat_map(|&(s, e)| [s, e]))
+    }
+}
+
+impl ClipDrag {
+    fn detaching_audio(&self) -> bool {
+        self.project
+            .track(&self.track)
+            .is_some_and(|t| t.kind == TrackKind::Video)
+            && self
+                .project
+                .track(&self.destination)
+                .is_some_and(|t| t.kind == TrackKind::Audio)
+    }
+
+    fn move_bounds(&self) -> (i64, i64) {
+        match (self.group.first(), self.group.last()) {
+            (Some(first), Some(last)) => (first.start, last.end),
+            _ => (self.clip.start.0, self.clip.end().unwrap().0),
+        }
+    }
+
+    fn move_delta(&mut self, raw: i64, playhead: i64, zoom: f32, snap: bool) -> (i64, Option<i64>) {
+        let (first, end) = self.move_bounds();
+        // Clamp the whole selection once, even when the grab was on the last clip.
+        let delta = raw.clamp(-first, i64::MAX - end);
+        let candidate = first + delta;
+        if !snap {
+            return (delta, None);
+        }
+        // A vertical drop should stay synchronized even near other snap targets.
+        if self.detaching_audio()
+            && (delta == 0 || (candidate > 0 && delta.unsigned_abs() as f32 * zoom <= 8.0))
+        {
+            return (0, Some(first));
+        }
+        if candidate == 0 && !self.group.is_empty() {
+            // An explicit drop at zero may insert before an occupied prefix.
+            return (delta, Some(0));
+        }
+        match self.snap_move(candidate, end - first, playhead, zoom) {
+            Some((start, guide)) => (start - first, Some(guide)),
+            None => (delta, None),
+        }
+    }
+
+    fn snap_move(&mut self, start: i64, dur: i64, playhead: i64, zoom: f32) -> Option<(i64, i64)> {
+        let project = &self.project;
+        let dest = project
+            .tracks
+            .iter()
+            .position(|t| t.id == self.destination && !t.locked)?;
+        let targets = self
+            .move_targets
+            .get_or_insert_with(|| MoveTargets::new(project, &self.clip.id, &self.group));
+        let guides = [0, playhead]
+            .into_iter()
+            .chain(project.markers.iter().map(|m| m.at.0))
+            .chain(targets.other_edges(dest));
+        super::geometry::snap_move_start(start, dur, &targets.tracks[dest], guides, zoom)
+    }
 }
 pub(super) struct TimelineState {
     pub zoom: f32,
     pub snapping: bool,
+    pub selection_widgets: Vec<egui::Id>,
+    press_modifiers: egui::Modifiers,
     pub drag: Option<DragSession>,
     pub caption_drag: Option<CaptionDragSession>,
     pub caption_capture: bool,
@@ -55,6 +277,8 @@ impl Default for TimelineState {
         Self {
             zoom: 1.8,
             snapping: true,
+            selection_widgets: Vec::new(),
+            press_modifiers: egui::Modifiers::NONE,
             drag: None,
             caption_drag: None,
             caption_capture: false,
@@ -65,7 +289,21 @@ impl Default for TimelineState {
 }
 
 impl DesktopApp {
+    fn group_member(&self, clip: &str) -> bool {
+        self.studio.selection_count() > 1 && self.studio.is_selected(clip)
+    }
+
+    fn selection_press(&self, clip: &str, modifiers: egui::Modifiers) -> bool {
+        if self.group_member(clip) {
+            // Keep the existing protection for locks and attached transitions.
+            !self.studio.can_cut()
+        } else {
+            modifiers.ctrl || modifiers.command || modifiers.shift
+        }
+    }
+
     pub(super) fn seek_ui(&mut self, frame: i64) {
+        self.deferred_seek = None;
         self.studio.seek(frame);
         self.timeline.follow.request_reveal();
     }
@@ -74,6 +312,7 @@ impl DesktopApp {
     }
     /// Call only after successful New/Open replacement, not cancelled or failed intents.
     pub(super) fn reset_timeline_view_ui(&mut self, ctx: &egui::Context) {
+        self.deferred_seek = None;
         let enabled = self.timeline.follow.enabled;
         if let Some(m) = self.timeline.follow.measured {
             egui::scroll_area::State::default().store(ctx, m.id);
@@ -119,8 +358,8 @@ impl DesktopApp {
                             pos,
                             button: egui::PointerButton::Primary,
                             pressed: true,
-                            ..
-                        } => Some(*pos),
+                            modifiers,
+                        } => Some((*pos, *modifiers)),
                         _ => None,
                     })
                     .collect::<Vec<_>>(),
@@ -139,7 +378,9 @@ impl DesktopApp {
             self.timeline.follow.suspended = false;
         }
         self.timeline.follow.was_playing = self.studio.playing;
-        for press in &presses {
+        for (press, modifiers) in &presses {
+            // Ctrl may change between a click and a shortcut on the release frame.
+            self.timeline.press_modifiers = *modifiers;
             if let Some(m) = measured.filter(|m| m.outer.contains(*press)) {
                 self.timeline.follow.pointer_capture = true;
                 // A header's own click freezes navigation, but is not a canvas transaction.
@@ -176,7 +417,10 @@ impl DesktopApp {
             ui.horizontal(|ui| {
                 ui.visuals_mut().selection.bg_fill = Color32::from_rgb(32, 78, 78);
                 ui.visuals_mut().selection.stroke.color = TEAL;
-                ui.label(egui::RichText::new("Timeline").strong().color(TEAL));
+                ui.label(egui::RichText::new("Timeline").strong().color(TEAL))
+                    .on_hover_text(
+                        "Ctrl+click to toggle clips or Shift+click to select a range on one track",
+                    );
                 ui.separator();
                 ui.checkbox(&mut self.timeline.snapping, "Snap");
                 if ui
@@ -240,6 +484,10 @@ impl DesktopApp {
                 {
                     self.add_subtitle_track_ui();
                 }
+                let count = self.studio.selection_count();
+                if count > 1 && ui.available_width() > 110.0 {
+                    ui.colored_label(TEAL, format!("{count} selected"));
+                }
             });
         });
         let reset_view = self.timeline.follow.reset_pending;
@@ -265,7 +513,7 @@ impl DesktopApp {
                     current,
                     m.viewport.width(),
                     m.content.x,
-                    self.studio.playhead,
+                    self.display_playhead(),
                     self.timeline.zoom,
                     self.timeline.follow.center,
                 );
@@ -276,9 +524,8 @@ impl DesktopApp {
                 self.timeline.follow.center = false;
             }
         }
-        let project = self.studio.project.clone();
-        let tracks: Vec<_> = project.tracks.iter().rev().collect();
-        let mut width = ((self.total().max(300) as f32 + 90.0) * self.timeline.zoom + HEADER)
+        let total = self.total();
+        let mut width = ((total.max(300) as f32 + 90.0) * self.timeline.zoom + HEADER)
             .max(ui.available_width() - 14.0);
         // Keep the release frame on the same canvas as the last preview. Only
         // active moves can create new timeline space, never presses or trims.
@@ -286,7 +533,7 @@ impl DesktopApp {
             .timeline
             .drag
             .as_ref()
-            .is_some_and(|d| d.active && matches!(d.kind, DragKind::Move));
+            .is_some_and(DragSession::moving_clip);
         let dt = ui.input(|i| i.stable_dt);
         let edge_target = |m| {
             if blocked || reset_view || !down || released {
@@ -298,8 +545,8 @@ impl DesktopApp {
             adjustment = edge_target(m);
             width = width.max(adjustment.unwrap_or(m.offset.x) + 2.0 * m.viewport.width());
         }
-        let subtitle_rows = project.subtitle_tracks.len();
-        let height = RULER + ROW * (tracks.len() + subtitle_rows) as f32;
+        let subtitle_rows = self.studio.project.subtitle_tracks.len();
+        let height = RULER + ROW * (self.studio.project.tracks.len() + subtitle_rows) as f32;
         let outer = ui.available_rect_before_wrap();
         let mut area = egui::ScrollArea::both()
             .id_salt("timeline-scroll")
@@ -315,15 +562,20 @@ impl DesktopApp {
             area = area.horizontal_scroll_offset(x);
         }
         let output = area.show(ui, |ui| {
+            let project = &self.studio.project;
             let (rect, response) = ui.allocate_exact_size(
                 egui::vec2(width, height.max(ui.available_height())),
                 egui::Sense::click_and_drag(),
             );
+            self.timeline.selection_widgets.clear();
+            self.timeline.selection_widgets.push(response.id);
             let g = TimelineGeometry {
                 origin: rect.left() + HEADER,
                 pixels_per_frame: self.timeline.zoom,
             };
             let painter = ui.painter_at(rect);
+            // Include the 3 pt trim hit band and minimum-width seams and captions.
+            let bounds = painter.clip_rect().expand(4.0);
             painter.rect_filled(rect, 0.0, Color32::from_rgb(19, 21, 28));
             let ruler = egui::Rect::from_min_max(
                 egui::pos2(g.origin, rect.top()),
@@ -335,7 +587,7 @@ impl DesktopApp {
             painter.text(
                 clock.center(),
                 egui::Align2::CENTER_CENTER,
-                timecode(self.studio.playhead, project.profile.frame_rate),
+                timecode(self.display_playhead(), project.profile.frame_rate),
                 egui::FontId::monospace(13.0),
                 AMBER,
             );
@@ -394,8 +646,12 @@ impl DesktopApp {
             let media_top = rect.top() + RULER + subtitle_rows as f32 * ROW;
             let mut hits = Vec::new();
             let mut seam_hits = Vec::new();
-            for (row, track) in tracks.iter().enumerate() {
+            let mut seam_rows = std::collections::HashMap::new();
+            for (row, track) in project.tracks.iter().rev().enumerate() {
                 let y = media_top + row as f32 * ROW;
+                if y + ROW < bounds.top() || y > bounds.bottom() {
+                    continue;
+                }
                 let row_rect = egui::Rect::from_min_max(
                     egui::pos2(g.origin, y),
                     egui::pos2(rect.right(), y + ROW),
@@ -416,6 +672,9 @@ impl DesktopApp {
 
                 painter.hline(rect.x_range(), y + ROW, egui::Stroke::new(1.0_f32, DIVIDER));
                 for clip in &track.clips {
+                    if g.x(clip.start.0) > bounds.right() {
+                        continue;
+                    }
                     let Ok(duration) = clip.duration() else {
                         continue;
                     };
@@ -424,11 +683,13 @@ impl DesktopApp {
                         egui::pos2(left, y + 5.0),
                         egui::pos2(right, y + ROW - 5.0),
                     );
-                    let selected = self
-                        .studio
-                        .selected
-                        .as_ref()
-                        .is_some_and(|s| s.clip == clip.id);
+                    if !cr.intersects(bounds) {
+                        continue;
+                    }
+                    if !project.transitions.is_empty() {
+                        seam_rows.insert(clip.id.as_str(), row);
+                    }
+                    let selected = self.studio.is_selected(&clip.id);
                     let dim = track.hidden || track.muted;
                     let color = if audio {
                         Color32::from_rgb(30, 71, 66)
@@ -479,12 +740,18 @@ impl DesktopApp {
                             cp.text(
                                 cr.left_bottom() + egui::vec2(7.0, -6.0),
                                 egui::Align2::LEFT_BOTTOM,
-                                format!("{} f", duration.0),
+                                if audio {
+                                    format!("{} f  Audio", duration.0)
+                                } else if clip.effects.audio_muted {
+                                    format!("{} f  Muted", duration.0)
+                                } else {
+                                    format!("{} f", duration.0)
+                                },
                                 egui::FontId::monospace(10.0),
                                 if dim { MUTED } else { accent },
                             );
                         }
-                        if selected {
+                        if selected && self.studio.selection_count() == 1 {
                             for x in [cr.left() + 3.0, cr.right() - 3.0] {
                                 painter.line_segment(
                                     [
@@ -498,18 +765,17 @@ impl DesktopApp {
                     }
                     hits.push((
                         cr,
-                        track.id.clone(),
-                        clip.clone(),
-                        track.locked || self.incident_transition(&clip.id),
+                        Selection {
+                            track: track.id.clone(),
+                            clip: clip.id.clone(),
+                        },
+                        track.locked,
                     ));
                 }
             }
             // Paint explicit overlap seams after clip bodies and resolve their hits first.
             for edge in &project.transitions {
-                let Some((track, _)) = project.find_clip(&edge.left_clip) else {
-                    continue;
-                };
-                let Some(row) = tracks.iter().position(|t| t.id == track.id) else {
+                let Some(&row) = seam_rows.get(edge.left_clip.as_str()) else {
                     continue;
                 };
                 let Ok(window) = project.transition_window(&edge.id) else {
@@ -522,6 +788,9 @@ impl DesktopApp {
                     egui::pos2(center - half, y + 5.0),
                     egui::pos2(center + half, y + ROW - 5.0),
                 );
+                if !seam.intersects(bounds) {
+                    continue;
+                }
                 let selected = self
                     .studio
                     .selected_transition()
@@ -547,17 +816,21 @@ impl DesktopApp {
                 painter.line_segment([seam.left_bottom(), seam.right_top()], stroke);
                 seam_hits.push((seam, edge.id.clone()));
             }
-            let caption_hits =
-                self.subtitle_rows_ui(ui, &painter, rect, g, &project.subtitle_tracks);
-            for marker in &project.markers {
+            let subtitles =
+                visible_subtitles(&project.subtitle_tracks, g, rect.top() + RULER, bounds);
+            let caption_hits = self.subtitle_rows_ui(ui, &painter, rect, g, &subtitles);
+            for marker in &self.studio.project.markers {
                 let x = g.x(marker.at.0);
+                if x < bounds.left() || x > bounds.right() || ruler.bottom() < bounds.top() {
+                    continue;
+                }
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.top() + RULER)],
                     egui::Stroke::new(1.0_f32, TEAL),
                 );
                 painter.circle_filled(egui::pos2(x, ruler.bottom() - 4.0), 3.0, TEAL);
             }
-            let x = g.x(self.studio.playhead);
+            let x = g.x(self.display_playhead());
             painter.vline(
                 x,
                 rect.y_range(),
@@ -578,43 +851,69 @@ impl DesktopApp {
                 AMBER,
                 egui::Stroke::NONE,
             ));
+            let media_hit = |pos| {
+                // A neighboring trim band can extend over a narrow clip. Prefer
+                // the actual body under the pointer before the extra hit area.
+                hits.iter()
+                    .rev()
+                    .find(|(r, _, _)| clip_context_hit(*r, pos))
+                    .or_else(|| {
+                        hits.iter()
+                            .rev()
+                            .find(|(r, _, _)| r.expand2(egui::vec2(3.0, 0.0)).contains(pos))
+                    })
+            };
+            let modifiers = presses
+                .last()
+                .map_or_else(|| ui.input(|i| i.modifiers), |(_, m)| *m);
             if !self.studio.saving
                 && !frozen
                 && let Some(pos) = response.hover_pos()
                 && pos.x >= g.origin
                 && !caption_hits.iter().any(|h| h.rect.contains(pos))
                 && !seam_hits.iter().any(|(r, _)| r.contains(pos))
-                && let Some((r, _, _, false)) = hits
-                    .iter()
-                    .rev()
-                    .find(|(r, _, _, _)| r.expand2(egui::vec2(3.0, 0.0)).contains(pos))
+                && let Some((r, hit, false)) = media_hit(pos)
+                && !self.incident_transition(&hit.clip)
             {
                 let edge = (pos.x - r.left()).abs().min((pos.x - r.right()).abs()) < 7.0;
-                ui.ctx().set_cursor_icon(if edge {
-                    egui::CursorIcon::ResizeHorizontal
-                } else {
-                    egui::CursorIcon::Grab
-                });
+                ui.ctx()
+                    .set_cursor_icon(if self.selection_press(&hit.clip, modifiers) {
+                        egui::CursorIcon::PointingHand
+                    } else if edge && !self.group_member(&hit.clip) {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
             }
             if let Some(pos) = secondary
                 && !background_blocked
                 && rect.intersect(ui.clip_rect()).contains(pos)
                 && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
                 && pos.y >= media_top
-                && !hits
-                    .iter()
-                    .any(|(r, _, _, _)| r.expand2(egui::vec2(3.0, 0.0)).contains(pos))
                 && !seam_hits.iter().any(|(r, _)| r.contains(pos))
                 && !caption_hits.iter().any(|h| h.rect.contains(pos))
             {
                 let row = ((pos.y - media_top) / ROW) as usize;
-                if let Some(track) = tracks.get(row) {
-                    self.open_track_context(&track.id, pos, ui.ctx());
+                if pos.x >= g.origin
+                    && let Some((_, hit, _)) = hits
+                        .iter()
+                        .rev()
+                        .find(|(r, _, _)| clip_context_hit(*r, pos))
+                {
+                    self.open_clip_context(&hit.track, &hit.clip, g.frame(pos.x), pos, ui.ctx());
+                } else if let Some(track) = media_track_at(&self.studio.project, row) {
+                    let id = track.id.clone();
+                    self.open_track_context(&id, pos, ui.ctx());
                 }
             }
             let context_owned = self.timeline.track_context.is_some();
             let caption_owned = self.caption_gestures(ui, rect, g, &caption_hits, &painter);
-            if !caption_owned && !context_owned && !background_blocked {
+            let header_owned = self
+                .timeline
+                .drag
+                .as_ref()
+                .is_some_and(DragSession::is_header);
+            if !caption_owned && !context_owned && !header_owned && !background_blocked {
                 // Capture the native press before click-and-drag crosses egui's threshold.
                 // Hit/mode/origin must never be re-resolved at the later motion position.
                 if response.is_pointer_button_down_on()
@@ -624,52 +923,80 @@ impl DesktopApp {
                     self.timeline.drag = None;
                     if let Some(press) = ui.input(|i| i.pointer.press_origin())
                         && press.x >= g.origin
-                        && let Some((r, track, clip, false)) = hits
-                            .iter()
-                            .rev()
-                            .find(|(r, _, _, _)| r.expand2(egui::vec2(3.0, 0.0)).contains(press))
+                        && let Some((r, hit, locked)) = media_hit(press)
+                        && !seam_hits.iter().any(|(r, _)| r.contains(press))
                     {
-                        let left = (press.x - r.left()).abs();
-                        let right = (press.x - r.right()).abs();
-                        // On very short clips both bands overlap: the nearest edge wins.
-                        let kind = if left.min(right) < 7.0 {
-                            if left <= right {
-                                DragKind::Left
-                            } else {
-                                DragKind::Right
+                        if self.selection_press(&hit.clip, modifiers) {
+                            self.timeline.drag = Some(DragSession {
+                                delta: 0,
+                                origin: DragOrigin::Selection,
+                            });
+                        } else if !locked
+                            && !self.incident_transition(&hit.clip)
+                            && let Some((track, clip)) = self.studio.project.find_clip(&hit.clip)
+                        {
+                            let left = (press.x - r.left()).abs();
+                            let right = (press.x - r.right()).abs();
+                            let mut group = Vec::new();
+                            if self.group_member(&hit.clip) {
+                                for c in &track.clips {
+                                    if self.studio.is_selected(&c.id) {
+                                        group.push(DragMember {
+                                            id: c.id.clone(),
+                                            start: c.start.0,
+                                            end: c.end().unwrap().0,
+                                        });
+                                    }
+                                }
+                                group.sort_unstable_by_key(|m| m.start);
                             }
-                        } else {
-                            DragKind::Move
-                        };
-                        self.timeline.drag = Some(DragSession {
-                            project: project.clone(),
-                            clip: clip.clone(),
-                            track: track.clone(),
-                            destination: track.clone(),
-                            kind,
-                            pointer_frame: g.frame(press.x),
-                            delta: 0,
-                            active: false,
-                        });
+                            // On very short clips both bands overlap: the nearest edge wins.
+                            let kind = if group.is_empty() && left.min(right) < 7.0 {
+                                if left <= right {
+                                    DragKind::Left
+                                } else {
+                                    DragKind::Right
+                                }
+                            } else {
+                                DragKind::Move
+                            };
+                            self.timeline.drag = Some(DragSession {
+                                delta: 0,
+                                origin: DragOrigin::Clip(Box::new(ClipDrag {
+                                    // One press-time snapshot guards commit against intervening edits.
+                                    project: self.studio.project.clone(),
+                                    clip: clip.clone(),
+                                    group,
+                                    track: hit.track.clone(),
+                                    destination: hit.track.clone(),
+                                    kind,
+                                    pointer_frame: g.frame(press.x),
+                                    move_targets: None,
+                                    active: false,
+                                })),
+                            });
+                        }
                     }
                 }
                 if response.drag_started_by(egui::PointerButton::Primary)
-                    && let Some(drag) = &mut self.timeline.drag
+                    && let Some(DragSession {
+                        origin: DragOrigin::Clip(drag),
+                        ..
+                    }) = &mut self.timeline.drag
                 {
                     drag.active = true;
-                    self.studio.select(Some(Selection {
-                        track: drag.track.clone(),
-                        clip: drag.clip.id.clone(),
-                    }));
+                    if drag.group.is_empty() {
+                        self.studio.select(Some(Selection {
+                            track: drag.track.clone(),
+                            clip: drag.clip.id.clone(),
+                        }));
+                    }
                     self.studio.stop_playback();
                 }
                 let pointer = response.interact_pointer_pos();
                 if let Some(pos) = pointer {
-                    let hit = hits
-                        .iter()
-                        .rev()
-                        .find(|(r, _, _, _)| r.expand2(egui::vec2(3.0, 0.0)).contains(pos));
                     if response.clicked() && pos.x >= g.origin {
+                        let mut seek = true;
                         if let Some((_, edge)) =
                             seam_hits.iter().rev().find(|(r, _)| r.contains(pos))
                         {
@@ -683,32 +1010,69 @@ impl DesktopApp {
                             self.subtitles.track = hit.track.clone();
                             self.show_inspector = true;
                             self.inspector_tab = super::InspectorTab::Properties;
-                        } else if let Some((_, track, clip, _)) = hit {
-                            self.studio.select(Some(Selection {
-                                track: track.clone(),
-                                clip: clip.id.clone(),
-                            }));
+                        } else if let Some((_, hit, _)) = media_hit(pos) {
+                            let modifiers = self.timeline.press_modifiers;
+                            if modifiers.shift {
+                                self.studio.select_range(hit.clone());
+                                seek = false;
+                            } else if modifiers.ctrl || modifiers.command {
+                                self.studio.toggle_selection(hit.clone());
+                                seek = false;
+                            } else {
+                                self.studio.select(Some(hit.clone()));
+                            }
                         } else if pos.y >= media_top {
                             let row = ((pos.y - media_top) / ROW) as usize;
-                            if let Some(t) = tracks.get(row) {
+                            if let Some(t) = media_track_at(&self.studio.project, row) {
                                 self.studio.selected_track = t.id.clone();
                                 self.studio.select(None);
                             }
                         }
-                        self.seek_ui(g.frame(pos.x).min(self.total().saturating_sub(1).max(0)));
+                        if seek {
+                            // The end boundary is a valid insertion point after the last frame.
+                            self.seek_ui(g.frame(pos.x).min(total));
+                        } else {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     if response.dragged_by(egui::PointerButton::Primary)
                         || response.drag_stopped_by(egui::PointerButton::Primary)
                     {
-                        if let Some(drag) = &mut self.timeline.drag {
-                            drag.delta = g.frame(pos.x) - drag.pointer_frame;
-                            let row = ((pos.y - media_top) / ROW).max(0.0) as usize;
-                            if matches!(drag.kind, DragKind::Move)
-                                && let Some(t) = tracks.get(row)
-                            {
-                                drag.destination = t.id.clone();
-                            }
-                            if self.timeline.snapping {
+                        if let Some(DragSession {
+                            origin: DragOrigin::Clip(drag),
+                            delta,
+                        }) = &mut self.timeline.drag
+                        {
+                            // Drag destinations and snap targets always use the full project.
+                            let project = &self.studio.project;
+                            *delta = g.frame(pos.x) - drag.pointer_frame;
+                            let row = ((pos.y - media_top) / ROW) as usize;
+                            let mut snap_guide = None;
+                            if matches!(drag.kind, DragKind::Move) {
+                                if pos.y >= media_top
+                                    && let Some(t) = media_track_at(project, row)
+                                {
+                                    drag.destination.clone_from(&t.id);
+                                } else {
+                                    // Leaving a row must never commit its last audio preview.
+                                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                                        drag.active = false;
+                                    }
+                                    drag.destination.clone_from(&drag.track);
+                                }
+                                (*delta, snap_guide) = drag.move_delta(
+                                    *delta,
+                                    self.studio.playhead,
+                                    self.timeline.zoom,
+                                    self.timeline.snapping,
+                                );
+                            } else if self.timeline.snapping {
+                                let edge = if matches!(drag.kind, DragKind::Right) {
+                                    drag.clip.end().map(|f| f.0).unwrap_or(drag.clip.start.0)
+                                } else {
+                                    drag.clip.start.0
+                                };
+                                let candidate = edge.saturating_add(*delta);
                                 let mut targets = vec![0, self.studio.playhead];
                                 targets.extend(project.markers.iter().map(|m| m.at.0));
                                 for t in &project.tracks {
@@ -721,47 +1085,81 @@ impl DesktopApp {
                                         }
                                     }
                                 }
-                                let edge = if matches!(drag.kind, DragKind::Right) {
-                                    drag.clip.end().map(|f| f.0).unwrap_or(drag.clip.start.0)
-                                } else {
-                                    drag.clip.start.0
-                                };
-                                let candidate = edge.saturating_add(drag.delta);
-                                drag.delta = snap_frame(
+                                let snapped = snap_frame(
                                     candidate,
                                     &targets,
                                     (8.0 / self.timeline.zoom).ceil() as i64,
-                                ) - edge;
+                                );
+                                *delta = snapped - edge;
+                                if snapped != candidate {
+                                    snap_guide = Some(snapped);
+                                }
                             }
-                            let row = tracks
+                            let row = project
+                                .tracks
                                 .iter()
+                                .rev()
                                 .position(|t| t.id == drag.destination)
                                 .unwrap_or(0);
-                            let dur = drag.clip.duration().map(|f| f.0).unwrap_or(1);
-                            let (start, len) = match drag.kind {
-                                DragKind::Move => {
-                                    (drag.clip.start.0.saturating_add(drag.delta).max(0), dur)
-                                }
-                                DragKind::Left => (
-                                    drag.clip.start.0.saturating_add(drag.delta).max(0),
-                                    (dur - drag.delta).max(1),
-                                ),
-                                DragKind::Right => (drag.clip.start.0, (dur + drag.delta).max(1)),
-                            };
                             let y = media_top + row as f32 * ROW;
-                            let ghost = egui::Rect::from_min_max(
-                                egui::pos2(g.x(start), y + 3.0),
-                                egui::pos2(g.x(start + len), y + ROW - 3.0),
-                            );
-                            painter.rect_filled(ghost, 3.0, TEAL.gamma_multiply(0.25));
-                            painter.rect_stroke(
-                                ghost,
-                                3.0,
-                                egui::Stroke::new(2.0_f32, AMBER),
-                                egui::StrokeKind::Inside,
-                            );
-                        } else if pos.x >= g.origin {
-                            self.seek_ui(g.frame(pos.x));
+                            let detach = drag.detaching_audio();
+                            let paint_ghost = |start: i64, end: i64| {
+                                let ghost = egui::Rect::from_min_max(
+                                    egui::pos2(g.x(start), y + 3.0),
+                                    egui::pos2(g.x(end), y + ROW - 3.0),
+                                );
+                                if ghost.intersects(bounds) {
+                                    painter.rect_filled(ghost, 3.0, TEAL.gamma_multiply(0.25));
+                                    painter.rect_stroke(
+                                        ghost,
+                                        3.0,
+                                        egui::Stroke::new(2.0_f32, AMBER),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if detach {
+                                        painter
+                                            .with_clip_rect(ghost.intersect(ui.clip_rect()))
+                                            .text(
+                                                ghost.left_center() + egui::vec2(6.0, 0.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                "Detach audio",
+                                                egui::FontId::proportional(12.0),
+                                                AUDIO,
+                                            );
+                                    }
+                                }
+                            };
+                            if drag.group.is_empty() {
+                                let (start, end) = drag.move_bounds();
+                                match drag.kind {
+                                    DragKind::Move => paint_ghost(start + *delta, end + *delta),
+                                    DragKind::Left => paint_ghost(
+                                        start.saturating_add(*delta).clamp(0, end - 1),
+                                        end,
+                                    ),
+                                    DragKind::Right => paint_ghost(
+                                        start,
+                                        end.saturating_add(*delta).max(start + 1),
+                                    ),
+                                }
+                            } else {
+                                for member in &drag.group {
+                                    paint_ghost(member.start + *delta, member.end + *delta);
+                                }
+                            }
+                            if let Some(guide) = snap_guide {
+                                let x = g.x(guide);
+                                painter.vline(x, rect.y_range(), egui::Stroke::new(1.0_f32, TEAL));
+                            }
+                        } else if self.timeline.drag.is_none()
+                            && (pos.x >= g.origin || self.timeline.follow.transaction_capture)
+                        {
+                            let frame = g.frame(pos.x).min(total);
+                            if response.drag_stopped_by(egui::PointerButton::Primary) {
+                                self.seek_ui(frame);
+                            } else if frame != self.display_playhead() {
+                                self.drag_seek_ui(frame);
+                            }
                         }
                     }
                 }
@@ -773,12 +1171,20 @@ impl DesktopApp {
                 }
             } // Caption ownership suppresses media activation, selection and fallback seeking.
             // Headers are genuine widgets, painted after the canvas so they own pointer input.
-            for (row, track) in tracks.iter().enumerate() {
+            let mut select_track = None;
+            let mut set_flags = None;
+            let mut remove_track = None;
+            for (row, track) in self.studio.project.tracks.iter().rev().enumerate() {
                 let y = media_top + row as f32 * ROW;
                 let header = egui::Rect::from_min_size(
                     egui::pos2(rect.left(), y),
                     egui::vec2(HEADER - 4.0, ROW),
                 );
+                if !header.intersects(bounds) {
+                    // Preserve the automatic IDs of subsequent header scopes while scrolling.
+                    ui.skip_ahead_auto_ids(1);
+                    continue;
+                }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
                     egui::Frame::new()
                         .fill(if self.studio.selected_track == track.id {
@@ -789,15 +1195,13 @@ impl DesktopApp {
                         .inner_margin(4.0)
                         .show(ui, |ui| {
                             ui.set_width(HEADER - 16.0);
-                            if ui
-                                .selectable_label(
-                                    self.studio.selected_track == track.id,
-                                    &track.name,
-                                )
-                                .clicked()
-                            {
-                                self.studio.selected_track = track.id.clone();
-                                self.studio.select(None);
+                            let title = ui.selectable_label(
+                                self.studio.selected_track == track.id,
+                                &track.name,
+                            );
+                            self.timeline.selection_widgets.push(title.id);
+                            if title.clicked() {
+                                select_track = Some(track.id.clone());
                             }
                             ui.horizontal(|ui| {
                                 let (mut muted, mut hidden, mut locked) =
@@ -814,7 +1218,7 @@ impl DesktopApp {
                                         .on_hover_text("Lock track edits")
                                         .changed();
                                 if changed && !self.studio.saving && !transaction {
-                                    self.studio.edit(Edit::SetTrackFlags {
+                                    set_flags = Some(Edit::SetTrackFlags {
                                         track: track.id.clone(),
                                         muted,
                                         hidden,
@@ -832,23 +1236,34 @@ impl DesktopApp {
                                     .on_hover_text("Remove empty track")
                                     .clicked()
                                 {
-                                    self.remove_track(track.id.clone(), ui.ctx());
+                                    remove_track = Some(track.id.clone());
                                 }
                             });
                         });
                 });
             }
+            if let Some(id) = select_track {
+                self.studio.selected_track = id;
+                self.studio.select(None);
+            }
+            if let Some(edit) = set_flags {
+                self.studio.edit(edit);
+            }
+            if let Some(id) = remove_track {
+                self.remove_track(id, ui.ctx());
+            }
+            // Paint the reorder guide over the header widgets, even at row boundaries.
+            track_drag::update(self, ui, rect, media_top, background_blocked);
             if !caption_owned
                 && !context_owned
                 && !background_blocked
                 && let Some(payload) = response.dnd_release_payload::<AssetDrop>()
                 && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+                && pos.y >= media_top
+                && pos.x >= g.origin
             {
-                let row = ((pos.y - media_top) / ROW).max(0.0) as usize;
-                if let Some(track) = tracks.get(row)
-                    && !track.locked
-                    && !self.studio.saving
-                {
+                let row = ((pos.y - media_top) / ROW) as usize;
+                if let Some(track) = media_track_at(&self.studio.project, row) {
                     self.insert_asset_at(payload.0.clone(), track.id.clone(), g.frame(pos.x));
                 }
             }
@@ -877,7 +1292,7 @@ impl DesktopApp {
             .timeline
             .drag
             .as_ref()
-            .is_some_and(|d| d.active && matches!(d.kind, DragKind::Move))
+            .is_some_and(DragSession::moving_clip)
             && self
                 .timeline
                 .follow
@@ -887,7 +1302,7 @@ impl DesktopApp {
         {
             ui.ctx().request_repaint();
         }
-        if !down || released {
+        if background_blocked || !down || released {
             self.timeline.follow.pointer_capture = false;
             self.timeline.follow.transaction_capture = false;
         }
@@ -902,24 +1317,51 @@ impl DesktopApp {
         }
     }
     fn commit_drag(&mut self) {
-        let Some(d) = self.timeline.drag.take() else {
+        let Some(DragSession {
+            origin: DragOrigin::Clip(d),
+            delta,
+        }) = self.timeline.drag.take()
+        else {
             return;
         };
         if !d.active {
             return;
         }
-        if d.project != self.studio.project {
+        if d.project != self.studio.project
+            || (!d.group.is_empty()
+                && (d.group.len() != self.studio.selection_count()
+                    || d.group.iter().any(|m| !self.studio.is_selected(&m.id))))
+        {
             self.studio.status = "Timeline changed during drag; gesture cancelled.".into();
             return;
         }
-        if d.delta == 0 && d.track == d.destination {
+        if delta == 0 && d.track == d.destination {
             return;
         }
         match d.kind {
+            DragKind::Move if d.detaching_audio() => {
+                let start = Frame(d.move_bounds().0 + delta);
+                let clips = if d.group.is_empty() {
+                    vec![d.clip.id]
+                } else {
+                    d.group.into_iter().map(|m| m.id).collect()
+                };
+                self.studio
+                    .detach_audio_to_track(d.track, clips, d.destination, start);
+            }
+            DragKind::Move if !d.group.is_empty() => {
+                let start = Frame(d.group[0].start + delta);
+                self.studio.edit(Edit::MoveClips {
+                    track: d.track,
+                    clips: d.group.into_iter().map(|m| m.id).collect(),
+                    destination: d.destination,
+                    start,
+                });
+            }
             DragKind::Move => self.studio.edit(Edit::Move {
                 clip: d.clip.id,
                 track: d.destination,
-                start: Frame(d.clip.start.0.saturating_add(d.delta).max(0)),
+                start: Frame(d.clip.start.0.saturating_add(delta).max(0)),
             }),
             DragKind::Left | DragKind::Right => {
                 let old = if matches!(d.kind, DragKind::Left) {
@@ -927,13 +1369,9 @@ impl DesktopApp {
                 } else {
                     d.clip.out_frame
                 };
-                let Some((num, den)) = source_shift(
-                    old.num,
-                    old.den,
-                    d.delta,
-                    d.clip.speed.num,
-                    d.clip.speed.den,
-                ) else {
+                let Some((num, den)) =
+                    source_shift(old.num, old.den, delta, d.clip.speed.num, d.clip.speed.den)
+                else {
                     self.studio.status = "Trim is outside the source range.".into();
                     return;
                 };
@@ -956,12 +1394,12 @@ impl DesktopApp {
                     let position = Edit::Move {
                         clip: d.clip.id,
                         track: d.track,
-                        start: Frame(d.clip.start.0.saturating_add(d.delta).max(0)),
+                        start: Frame(d.clip.start.0.saturating_add(delta).max(0)),
                     };
                     // Batch validates each member. Extend by moving the old, shorter
                     // clip left first; contract by shortening before moving right.
                     // Thus no intermediate right edge can overlap a valid follower.
-                    let edits = if d.delta < 0 {
+                    let edits = if delta < 0 {
                         vec![position, trim]
                     } else {
                         vec![trim, position]

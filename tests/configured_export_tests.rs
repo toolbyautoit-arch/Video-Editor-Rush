@@ -193,6 +193,32 @@ fn encoder_specific_argument_matrix_and_named_quality() {
     assert!(!a.iter().any(|x| x == "-crf" || x == "yuv420p"));
 }
 #[test]
+fn source_lossless_requires_h264_nvenc_and_explicit_lossless_tuning() {
+    let requested = settings(C::Mp4, V::H264, B::Nvenc, Q::Lossless);
+    assert!(requested.source_lossless());
+    let opts = args(&requested);
+    for (name, value) in [
+        ("-c:v", "h264_nvenc"),
+        ("-tune", "lossless"),
+        ("-rc", "constqp"),
+        ("-qp", "0"),
+    ] {
+        assert!(pair(&opts, name, value));
+    }
+    for backend in [B::Cpu, B::Qsv, B::Amf] {
+        assert!(
+            settings(C::Mp4, V::H264, backend, Q::Lossless)
+                .validate()
+                .is_err()
+        );
+    }
+    assert!(
+        settings(C::Mp4, V::Hevc, B::Nvenc, Q::Lossless)
+            .validate()
+            .is_err()
+    );
+}
+#[test]
 fn validation_rejects_every_unsupported_tuple_and_quantizer_boundary() {
     for container in [C::Mp4, C::WebM, C::Matroska] {
         for codec in [V::H264, V::Hevc, V::Vp9, V::Ffv1] {
@@ -389,6 +415,70 @@ fn probe(tools: &Toolchain, path: &Path) -> serde_json::Value {
     .unwrap()
 }
 #[test]
+fn zoom_and_grayscale_keep_alpha_and_render_together() {
+    let tools = Toolchain::discover().unwrap();
+    let f = Fixture::new();
+    let mut project = plan(&f, &tools).project().clone();
+    let fx = &mut project.tracks[0].clips[0].effects;
+    fx.scale.value = 1_500_000;
+    fx.grayscale = true;
+    let plan = timeline::compile(&project, &f.0).unwrap();
+    let image = timeline::preview(&plan, &tools, Frame(3), &CancelToken::default()).unwrap();
+    let (pixels, rest) = image.rgba.as_chunks::<4>();
+    assert!(rest.is_empty());
+    assert!(
+        pixels
+            .iter()
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
+    );
+    assert!(pixels.iter().any(|p| p[0] > 50));
+}
+
+#[test]
+fn zoom_changes_the_picture_and_agrees_in_preview_playback_and_export() {
+    let tools = Toolchain::discover().unwrap();
+    let f = Fixture::new();
+    let original = plan(&f, &tools);
+    let mut project = original.project().clone();
+    project.tracks[0].clips[0].effects.scale.value = 2_000_000;
+    let zoom = timeline::compile(&project, &f.0).unwrap();
+    let cancel = CancelToken::default();
+    let preview = timeline::preview(&zoom, &tools, Frame(3), &cancel).unwrap();
+    assert_eq!((preview.width, preview.height), (64, 48));
+    assert!(
+        preview.rgba
+            != timeline::preview(&original, &tools, Frame(3), &cancel)
+                .unwrap()
+                .rgba
+    );
+    let video = media::run(&zoom.video_job(&tools, Frame(0)).unwrap(), &cancel)
+        .unwrap()
+        .stdout;
+    let bytes = 64 * 48 * 4;
+    assert_eq!(video.len(), 7 * bytes);
+    assert!(preview.rgba == video[3 * bytes..4 * bytes]);
+    let dest = f.0.join("zoom.mkv");
+    let h = timeline::start_export_with_settings(
+        zoom,
+        tools.clone(),
+        dest.clone(),
+        settings(C::Matroska, V::Ffv1, B::Cpu, Q::Lossless),
+    )
+    .unwrap();
+    let event = terminal(&h);
+    assert!(matches!(event, ExportEvent::Completed(_)), "{event:?}");
+    let decoded = checked(
+        Command::new(&tools.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&dest)
+            .args([
+                "-map", "0:v:0", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+            ]),
+    );
+    assert!(decoded == video, "zoomed export differs from playback");
+}
+
+#[test]
 fn real_cpu_mux_and_lossless_rendered_master_match_shared_rgba_pcm_graph() {
     let tools = Toolchain::discover().unwrap();
     let f = Fixture::new();
@@ -538,6 +628,110 @@ fn configured_path_protection_validation_cancellation_and_failure_cleanup() {
     assert!(!dest.exists());
     f.clean();
 }
+#[test]
+fn nvenc_decoder_retry_stays_private_and_keeps_the_selected_encoder() {
+    let f = Fixture::new();
+    let mut tools = Toolchain::discover().unwrap();
+    let path = f.0.join("source.mp4");
+    checked(
+        Command::new(&tools.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=30:d=1",
+                "-c:v",
+                "libx264",
+                "-threads:v",
+                "2",
+            ])
+            .arg(&path),
+    );
+    let mut asset = media::probe_asset(&path, &tools, &CancelToken::default()).unwrap();
+    asset.path = "source.mp4".into();
+    let mut p = Project::default();
+    let id = AssetId::new("source").unwrap();
+    p.assets.insert(id.clone(), asset);
+    p.tracks[0].clips.push(Clip {
+        id: "cut".into(),
+        asset_id: id,
+        start: Frame(0),
+        in_frame: SourceFrame::integer(0),
+        out_frame: SourceFrame::integer(30),
+        speed: Rate::new(1, 1).unwrap(),
+        effects: Effects::neutral(Frame(30)),
+    });
+    let plan = timeline::compile(&p, &f.0).unwrap();
+    let source = f.0.join("decoder.rs");
+    fs::write(&source, r#"
+        fn main() {
+            use std::{env, fs, path::Path};
+            let exe = env::current_exe().unwrap();
+            let args: Vec<_> = env::args().collect();
+            let stage = Path::new(args.last().unwrap());
+            assert_eq!(stage.extension().unwrap(), "stage");
+            let pair = |k:&str, v:&str| args.windows(2).any(|p| p[0] == k && p[1] == v);
+            assert!(pair("-c:v", "h264_nvenc") && pair("-qp", "18"));
+            let marker = exe.with_extension("attempt");
+            if pair("-hwaccel", "cuda") {
+                assert!(!marker.exists());
+                fs::write(marker, stage.to_str().unwrap()).unwrap();
+                fs::write(stage, b"partial").unwrap();
+                println!("frame=8");
+                eprintln!("[h264 @ 0x10] Failed setup for format cuda: hwaccel initialisation returned error.");
+                eprintln!("[vost#0:0/h264_nvenc @ 0x20] [enc:h264_nvenc @ 0x30] Could not open encoder before EOF");
+                std::process::exit(1);
+            }
+            assert!(pair("-pix_fmt", "yuv420p"));
+            assert_eq!(fs::read_to_string(&marker).unwrap(), stage.to_str().unwrap());
+            assert_eq!(fs::metadata(stage).unwrap().len(), 0);
+            fs::remove_file(marker).unwrap();
+            println!("frame=1");
+            fs::write(stage, b"second attempt").unwrap();
+            if !exe.with_extension("short").exists() { println!("frame=30"); }
+            println!("progress=end");
+        }
+    "#).unwrap();
+    tools.ffmpeg = f.0.join(if cfg!(windows) {
+        "decoder.exe"
+    } else {
+        "decoder"
+    });
+    checked(
+        Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&tools.ffmpeg),
+    );
+    for short in [false, true] {
+        if short {
+            fs::write(tools.ffmpeg.with_extension("short"), b"").unwrap();
+        }
+        let dest = f.0.join(format!("retry-{short}.mp4"));
+        let h = timeline::start_export_with_settings(
+            plan.clone(),
+            tools.clone(),
+            dest.clone(),
+            settings(C::Mp4, V::H264, B::Nvenc, Q::High),
+        )
+        .unwrap();
+        let event = terminal(&h);
+        if short {
+            assert!(
+                matches!(event, ExportEvent::Failed(ref e) if e.contains("frames")),
+                "{event:?}"
+            );
+            assert!(!dest.exists());
+        } else {
+            assert_eq!(event, ExportEvent::Completed(dest.clone()));
+            assert_eq!(fs::read(dest).unwrap(), b"second attempt");
+        }
+        f.clean();
+    }
+}
+
 #[test]
 fn explicit_unavailable_hardware_is_one_failed_attempt_without_cpu_fallback() {
     let f = Fixture::new();

@@ -147,6 +147,17 @@ impl Asset {
     }
 }
 impl Clip {
+    /// Absolute source position on the project FPS grid for integer-speed cuts.
+    /// Local output frame zero always samples the in-point, even after a split.
+    pub(crate) fn integer_source_frame(&self, local: i64) -> Option<i64> {
+        if self.in_frame.den != 1 || self.out_frame.den != 1 || self.speed.den != 1 || local < 0 {
+            return None;
+        }
+        let offset = local.checked_mul(i64::from(self.speed.num))?;
+        let frame = self.in_frame.num.checked_add(offset)?;
+        (frame < self.out_frame.num).then_some(frame)
+    }
+
     pub fn duration(&self) -> Result<Frame, Error> {
         speed_valid(self.speed)?;
         let (n, d) = difference(self.out_frame, self.in_frame)?;

@@ -1,6 +1,10 @@
 //! Native egui pointer-event regressions: no synthetic payloads or direct gesture commits.
 use super::*;
 
+mod clip_edits;
+mod ripple;
+mod zoom;
+
 struct PointerEditor {
     app: DesktopApp,
     ctx: egui::Context,
@@ -20,6 +24,9 @@ impl PointerEditor {
         editor
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_with_modifiers(events, egui::Modifiers::NONE);
+    }
+    fn frame_with_modifiers(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
         self.time += 1.0 / 60.0;
         self.output = self.ctx.run(
             egui::RawInput {
@@ -29,6 +36,7 @@ impl PointerEditor {
                 )),
                 time: Some(self.time),
                 events,
+                modifiers,
                 ..Default::default()
             },
             |ctx| self.app.show(ctx),
@@ -59,7 +67,9 @@ impl PointerEditor {
         let normal = crate::ui::PANEL;
         let disabled = normal.gamma_multiply(self.ctx.style().visuals.disabled_alpha());
         find_shape(&self.output, &|shape| match shape {
-            egui::Shape::Rect(rect) if (rect.fill == normal || rect.fill == disabled) && rect.rect.height() == 27.0 => {
+            egui::Shape::Rect(rect)
+                if (rect.fill == normal || rect.fill == disabled) && rect.rect.height() == 27.0 =>
+            {
                 Some(rect.rect)
             }
             _ => None,
@@ -154,6 +164,70 @@ fn find_shape(
         })
     }
     output.shapes.iter().find_map(|s| visit(&s.shape, find))
+}
+
+#[test]
+fn scrub_busy_preview_keeps_only_the_latest_target_until_idle_or_release() {
+    let mut app = populated();
+    app.seek_ui(5);
+    for frame in 6..=125 {
+        app.drag_seek_ui(frame);
+        app.flush_drag_seek(true, true);
+        assert_eq!(app.studio.playhead, 5);
+        assert_eq!(app.display_playhead(), frame);
+    }
+    // Completion while the pointer stays down must not require another move.
+    app.flush_drag_seek(true, false);
+    assert_eq!(app.studio.playhead, 125);
+    app.drag_seek_ui(98);
+    app.drag_seek_ui(23);
+    app.flush_drag_seek(false, true);
+    assert_eq!(app.studio.playhead, 23);
+    assert!(app.deferred_seek.is_none());
+
+    app.drag_seek_ui(34);
+    app.seek_ui(63);
+    app.flush_drag_seek(true, false);
+    assert_eq!(
+        app.display_playhead(),
+        63,
+        "ordinary seek supersedes a drag"
+    );
+}
+
+#[test]
+fn scrub_monitor_releases_at_the_last_position_without_another_change() {
+    let mut e = PointerEditor::new(populated());
+    let label = find_shape(&e.output, &|shape| match shape {
+        egui::Shape::Text(t) if t.galley.text() == "150 frames" => {
+            Some(t.galley.rect.translate(t.pos.to_vec2()))
+        }
+        _ => None,
+    })
+    .expect("project monitor slider label");
+    let end = label.left_center() - egui::vec2(70.0, 0.0);
+    e.press(end - egui::vec2(150.0, 0.0));
+    let start = e.app.studio.playhead;
+    e.move_to(end);
+    let target = e.app.display_playhead();
+    assert!(target > start);
+    // Model a pending preview at a different frame on the release pass.
+    e.app.studio.playhead = start;
+    e.app.drag_seek_ui(target);
+    e.release(end);
+    assert_eq!(e.app.studio.playhead, target);
+    assert!(e.app.deferred_seek.is_none());
+}
+
+#[test]
+fn scrub_ruler_release_uses_the_final_pointer_even_beyond_the_origin() {
+    let mut e = PointerEditor::new(populated());
+    let origin = e.ruler().left_center();
+    e.press(origin + egui::vec2(30.0, 0.0));
+    e.move_to(origin + egui::vec2(90.0, 0.0));
+    assert_eq!(e.app.studio.playhead, 50);
+    e.release(origin - egui::vec2(8.0, 0.0));
+    assert_eq!(e.app.studio.playhead, 0);
 }
 
 #[test]

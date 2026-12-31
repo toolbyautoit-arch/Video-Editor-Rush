@@ -1,4 +1,5 @@
 //! Owned, immutable workspace-only FFmpeg resources. No user-controlled basenames.
+use super::graph::Stream;
 use crate::render::RenderError;
 use std::{
     collections::BTreeMap,
@@ -16,11 +17,13 @@ pub(super) struct RenderResources {
     directory: PathBuf,
     next: AtomicU64,
     registry: Mutex<Registry>,
+    // (distinct variants, aggregate MiB). No eviction while raw jobs may exist.
+    stream_limits: (usize, usize),
 }
 #[derive(Debug, Default)]
 struct Registry {
     files: Vec<PathBuf>,
-    streams: BTreeMap<(i64, bool, bool), PathBuf>,
+    streams: BTreeMap<(i64, Stream), PathBuf>,
     stream_bytes: usize,
 }
 impl RenderResources {
@@ -56,6 +59,7 @@ impl RenderResources {
                         directory,
                         next: AtomicU64::new(0),
                         registry: Mutex::new(Registry::default()),
+                        stream_limits: (64, 16),
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -66,6 +70,28 @@ impl RenderResources {
             "cannot reserve private render directory".into(),
         ))
     }
+    pub fn for_media_graph(
+        base: &Path,
+        graph: &str,
+        inputs: &[PathBuf],
+    ) -> Result<Option<Self>, RenderError> {
+        // Byte lengths conservatively cover Windows UTF-16 units. Count repeated
+        // paths and per-input quoting/seek/still flags, leaving ~8K of the 32,767
+        // units for the executable, staging path, stream trims and encoder flags.
+        let estimate = inputs.iter().fold(graph.len(), |size, path| {
+            size.saturating_add(path.as_os_str().len())
+                .saturating_add(128)
+        });
+        if estimate <= 24_000 {
+            return Ok(None);
+        }
+        // Keep the original feature-plan caps. Media-only plans previously
+        // allowed arbitrary seeks inline; budget room for all three stream
+        // variants across a scrub, even near the 1 MB per-graph limit.
+        let mut resources = Self::new(base)?;
+        resources.stream_limits = (4096, 256);
+        Ok(Some(resources))
+    }
     pub fn write(&self, kind: &str, text: &str) -> Result<PathBuf, RenderError> {
         let mut registry = self
             .registry
@@ -73,7 +99,7 @@ impl RenderResources {
             .map_err(|_| RenderError::Invalid("resource registry lock poisoned".into()))?;
         self.write_owned(&mut registry, kind, text)
     }
-    pub fn stream_graph(&self, key: (i64, bool, bool), text: &str) -> Result<PathBuf, RenderError> {
+    pub fn stream_graph(&self, key: (i64, Stream), text: &str) -> Result<PathBuf, RenderError> {
         // One lock covers lookup, both reservations, disk write and publication.
         // No eviction: outstanding raw JobSpecs cannot carry their own lifetime guard.
         let mut registry = self
@@ -89,8 +115,11 @@ impl RenderResources {
             .ok_or_else(|| {
                 RenderError::Invalid("stream graph size overflow; compile a fresh plan".into())
             })?;
-        if registry.streams.len() >= 64 || bytes > 16 * 1024 * 1024 {
-            return Err(RenderError::Invalid("render plan stream graph limit reached (64 variants / 16 MiB); compile a fresh plan for more seek positions".into()));
+        let (variants, mib) = self.stream_limits;
+        if registry.streams.len() >= variants || bytes > mib * 1024 * 1024 {
+            return Err(RenderError::Invalid(format!(
+                "render plan stream graph limit reached ({variants} variants / {mib} MiB); compile a fresh plan for more seek positions"
+            )));
         }
         let path = self.write_owned(&mut registry, "stream-graph", text)?;
         registry.stream_bytes = bytes;
@@ -185,4 +214,40 @@ pub(super) fn filter_option_literal(path: &Path) -> Result<String, RenderError> 
         graph.push(c);
     }
     Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn long_media_seeks_keep_earlier_jobs_valid_until_last_owner_drops() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .canonicalize()
+            .unwrap();
+        let graph = "x".repeat(33_000);
+        let resources = Arc::new(
+            RenderResources::for_media_graph(&base, &graph, &[])
+                .unwrap()
+                .unwrap(),
+        );
+        let owner = resources.clone();
+        let first = resources.stream_graph((0, Stream::Video), &graph).unwrap();
+        for frame in 1..=65 {
+            let text = format!("{graph}{frame}");
+            resources
+                .stream_graph((frame, Stream::Video), &text)
+                .unwrap();
+        }
+        drop(resources);
+        assert_eq!(
+            owner.stream_graph((0, Stream::Video), &graph).unwrap(),
+            first
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), graph);
+        drop(owner);
+        assert!(!first.parent().unwrap().exists());
+    }
 }

@@ -20,9 +20,9 @@ const STDOUT_LIMIT: usize = 64 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
 const PAIRS: [(VideoCodec, EncodingBackend); 6] = [
     (VideoCodec::H264, EncodingBackend::Nvenc),
+    (VideoCodec::Hevc, EncodingBackend::Nvenc),
     (VideoCodec::H264, EncodingBackend::Qsv),
     (VideoCodec::H264, EncodingBackend::Amf),
-    (VideoCodec::Hevc, EncodingBackend::Nvenc),
     (VideoCodec::Hevc, EncodingBackend::Qsv),
     (VideoCodec::Hevc, EncodingBackend::Amf),
 ];
@@ -89,6 +89,40 @@ fn encoder_name(codec: VideoCodec, backend: EncodingBackend) -> &'static str {
     settings(codec, backend).encoder_name()
 }
 
+// A cold executable scan or a busy driver can outlast one attempt. Only
+// retry the same native job, once, after the direct child has been reaped.
+fn check_job(
+    runner: &impl ProbeRunner,
+    job: &JobSpec,
+    cancel: &CancelToken,
+) -> Result<ProbeOutput, ProbeFailure> {
+    let result = runner.run(job, cancel, CHILD_DEADLINE);
+    let transient = match &result {
+        Err(ProbeFailure::TimedOut(_)) => true,
+        Ok(output) if !output.success => {
+            let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            [
+                "busy",
+                "temporarily unavailable",
+                "out of memory",
+                "cannot allocate memory",
+                "timed out",
+            ]
+            .iter()
+            .any(|reason| message.contains(reason))
+        }
+        _ => false,
+    };
+    if !transient || cancel.is_cancelled() {
+        return result;
+    }
+    thread::sleep(Duration::from_millis(80));
+    if cancel.is_cancelled() {
+        return Err(ProbeFailure::Cancelled);
+    }
+    runner.run(job, cancel, CHILD_DEADLINE)
+}
+
 fn probe(
     tools: &Toolchain,
     runner: &impl ProbeRunner,
@@ -98,7 +132,8 @@ fn probe(
     if cancel.is_cancelled() {
         return;
     }
-    let listing = runner.run(
+    let listing = check_job(
+        runner,
         &JobSpec {
             executable: tools.ffmpeg.clone(),
             args: ["-hide_banner", "-nostdin", "-encoders"]
@@ -107,7 +142,6 @@ fn probe(
                 .collect(),
         },
         cancel,
-        CHILD_DEADLINE,
     );
     let names = match listing {
         Ok(output) if output.success => Ok(listed_encoders(&output.stdout)),
@@ -131,7 +165,7 @@ fn probe(
             Ok(_) => {
                 let result = runtime_job(tools, codec, backend)
                     .map_err(|e| ProbeFailure::Other(e.to_string()))
-                    .and_then(|job| runner.run(&job, cancel, CHILD_DEADLINE));
+                    .and_then(|job| check_job(runner, &job, cancel));
                 match result {
                     Ok(output) if output.success => (
                         true,
@@ -375,12 +409,12 @@ fn run_child(
             failure = Some(ProbeFailure::Cancelled);
             break;
         }
-        if started.elapsed() >= deadline {
-            failure = Some(ProbeFailure::TimedOut(Vec::new()));
-            break;
-        }
         match owned.child.try_wait() {
             Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() >= deadline => {
+                failure = Some(ProbeFailure::TimedOut(Vec::new()));
+                break;
+            }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(error) => {
                 failure = Some(ProbeFailure::Other(format!(
@@ -509,7 +543,13 @@ mod tests {
             Err(ProbeFailure::TimedOut(Vec::new())),
             Err(ProbeFailure::Other("missing executable".into())),
         ] {
-            let runner = Scripted::new(vec![outcome]);
+            let mut attempts = Vec::new();
+            if matches!(outcome, Err(ProbeFailure::TimedOut(_))) {
+                attempts.push(Err(ProbeFailure::TimedOut(Vec::new())));
+            }
+            attempts.push(outcome);
+            let expected_count = attempts.len();
+            let runner = Scripted::new(attempts);
             let results = checked(&start_with_runner(tools(), runner.clone()).unwrap());
             assert_eq!(results.len(), 6);
             assert!(
@@ -517,8 +557,41 @@ mod tests {
                     .iter()
                     .all(|r| !r.2 && r.3.contains("listing") && !r.3.contains("not listed"))
             );
-            assert_eq!(runner.jobs.lock().unwrap().len(), 1);
+            assert_eq!(runner.jobs.lock().unwrap().len(), expected_count);
         }
+    }
+    #[test]
+    fn cold_listing_and_temporarily_busy_runtime_retry_the_exact_job_once() {
+        let runner = Scripted::new(vec![
+            Err(ProbeFailure::TimedOut(Vec::new())),
+            Ok(output(b" V....D h264_nvenc NVIDIA", b"", true)),
+            Ok(output(
+                b"",
+                b"OpenEncodeSessionEx failed: out of memory (10)",
+                false,
+            )),
+            Ok(output(b"", b"", true)),
+        ]);
+        let results = checked(&start_with_runner(tools(), runner.clone()).unwrap());
+        assert!(results[0].2);
+        assert!(results[1..].iter().all(|r| !r.2));
+        let jobs = runner.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[0].args, jobs[1].args);
+        assert_eq!(jobs[2].args, jobs[3].args);
+        assert!(jobs[2].args.iter().any(|a| a == "h264_nvenc"));
+    }
+    #[test]
+    fn persistent_session_failure_is_bounded_and_never_enables_gpu() {
+        let runner = Scripted::new(vec![
+            Ok(output(b" V....D h264_nvenc NVIDIA", b"", true)),
+            Ok(output(b"", b"Device Busy", false)),
+            Ok(output(b"", b"Device Busy", false)),
+        ]);
+        let results = checked(&start_with_runner(tools(), runner.clone()).unwrap());
+        assert!(results.iter().all(|r| !r.2));
+        assert!(results[0].3.contains("Device Busy"));
+        assert_eq!(runner.jobs.lock().unwrap().len(), 3);
     }
     #[test]
     fn initialization_is_independent_per_codec_and_uses_shared_high_settings() {
@@ -532,22 +605,22 @@ mod tests {
         outcomes.extend((0..6).map(|i| {
             Ok(output(
                 b"",
-                if i == 3 {
+                if i == 1 {
                     b"driver initialization failed"
                 } else {
                     b""
                 },
-                i != 3,
+                i != 1,
             ))
         }));
         let runner = Scripted::new(outcomes);
         let results = checked(&start_with_runner(tools(), runner.clone()).unwrap());
         assert_eq!(results.len(), 6);
         assert!(results[0].2);
-        assert!(!results[3].2);
+        assert!(!results[1].2);
         assert!(
-            results[3].3.contains("hevc_nvenc")
-                && results[3].3.contains("driver initialization failed")
+            results[1].3.contains("hevc_nvenc")
+                && results[1].3.contains("driver initialization failed")
         );
         assert!(results[4].2 && results[5].2);
         let jobs = runner.jobs.lock().unwrap();

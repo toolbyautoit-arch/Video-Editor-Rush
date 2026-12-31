@@ -14,6 +14,13 @@ pub(super) enum Intent {
 }
 
 impl DesktopApp {
+    pub(super) fn can_ripple_delete(&self, ctx: &egui::Context) -> bool {
+        self.clip_actions_available()
+            && !egui::DragAndDrop::has_any_payload(ctx)
+            && self.studio.extra_selection().is_none()
+            && self.studio.can_cut()
+    }
+
     pub(super) fn request_intent(&mut self, intent: Intent, ctx: &egui::Context) {
         self.cancel_timeline_gestures();
         if self.studio.saving {
@@ -125,7 +132,7 @@ impl DesktopApp {
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {
         self.guard_caption_gestures(ctx);
         // Replay owned Escape in native order with pointer events, not before a release.
-        if self.timeline.caption_capture
+        let caption_escape = self.timeline.caption_capture
             && ctx.input(|i| {
                 i.raw.events.iter().any(|e| {
                     matches!(
@@ -137,24 +144,21 @@ impl DesktopApp {
                         }
                     )
                 })
-            })
-        {
+            });
+        let keyboard_available = !caption_escape
+            && shortcuts_allowed(
+                ctx.wants_keyboard_input(),
+                self.dialog.is_some() || self.pending_save.is_some(),
+            )
+            && self.timeline.track_context.is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx
+                .input(|i| i.focused && !i.raw.events.contains(&egui::Event::WindowFocused(false)));
+        // Observe the chord even when its events belong to a widget or menu.
+        self.edit_shortcuts(ctx, keyboard_available);
+        if !keyboard_available {
             return;
         }
-        if !shortcuts_allowed(
-            ctx.wants_keyboard_input(),
-            self.dialog.is_some() || self.pending_save.is_some(),
-        ) {
-            return;
-        }
-        let native_clipboard = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
-                )
-            })
-        });
         let command = ctx.input(|i| i.modifiers.command);
         if command {
             let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
@@ -166,26 +170,6 @@ impl DesktopApp {
                 self.open_path_dialog(super::dialogs::PathKind::Import, None);
             } else if key(egui::Key::S) && !self.studio.saving {
                 self.open_path_dialog(super::dialogs::PathKind::Save, None);
-            } else if key(egui::Key::Z) && !self.studio.saving {
-                self.cancel_timeline_gestures();
-                if ctx.input(|i| i.modifiers.shift) {
-                    self.studio.redo();
-                } else {
-                    self.studio.undo();
-                }
-            } else if key(egui::Key::Y) && !self.studio.saving {
-                self.cancel_timeline_gestures();
-                self.studio.redo();
-            } else if key(egui::Key::X) && !native_clipboard && self.selected_unlocked() {
-                self.studio.cut();
-            } else if key(egui::Key::C) && !native_clipboard {
-                self.studio.copy();
-            } else if key(egui::Key::V)
-                && !native_clipboard
-                && self.studio.can_paste()
-                && !self.studio.saving
-            {
-                self.studio.paste();
             }
         } else {
             let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
@@ -247,7 +231,7 @@ impl DesktopApp {
                     })
                 }) && exact_key(egui::Key::X, egui::Modifiers::NONE))
             {
-                if self.studio.extra_selection().is_none() && self.selected_unlocked() {
+                if self.can_ripple_delete(ctx) {
                     self.studio.delete_selected(true);
                 }
             } else if !self.timeline.caption_capture
@@ -258,7 +242,7 @@ impl DesktopApp {
                 && exact_key(egui::Key::F, egui::Modifiers::NONE)
             {
                 self.center_playhead_ui();
-            } else if key(egui::Key::Delete) {
+            } else if exact_key(egui::Key::Delete, egui::Modifiers::NONE) {
                 if let Some((track, cue)) = self.studio.selected_subtitle() {
                     if !track.locked && !self.studio.saving {
                         self.studio.edit(Edit::RemoveSubtitle {
@@ -267,8 +251,8 @@ impl DesktopApp {
                     }
                 } else if self.studio.selected_transition().is_some() && !self.studio.saving {
                     self.studio.remove_crossfade();
-                } else if self.selected_unlocked() {
-                    self.studio.delete_selected(false);
+                } else if self.can_ripple_delete(ctx) {
+                    self.studio.delete_selected(true);
                 }
             } else if key(egui::Key::ArrowLeft) {
                 self.seek_ui(self.studio.playhead.saturating_sub(1));
@@ -278,18 +262,6 @@ impl DesktopApp {
                 self.seek_ui(0);
             } else if key(egui::Key::End) {
                 self.seek_ui(self.total().saturating_sub(1).max(0));
-            }
-        }
-        // egui emits clipboard events rather than key presses on some native platforms.
-        let events = ctx.input(|i| i.events.clone());
-        for event in events {
-            match event {
-                egui::Event::Copy => self.studio.copy(),
-                egui::Event::Cut if self.selected_unlocked() => self.studio.cut(),
-                egui::Event::Paste(_) if self.studio.can_paste() && !self.studio.saving => {
-                    self.studio.paste()
-                }
-                _ => {}
             }
         }
     }

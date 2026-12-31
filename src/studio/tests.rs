@@ -164,7 +164,7 @@ fn cross_base_save_clears_history_and_clipboard() {
         notes: "saved".into(),
     });
     s.clipboard = Some(Clipboard {
-        clip: Clip {
+        clips: vec![Clip {
             id: "clip".into(),
             asset_id: AssetId::new("a").unwrap(),
             start: Frame(0),
@@ -172,7 +172,7 @@ fn cross_base_save_clears_history_and_clipboard() {
             out_frame: SourceFrame::integer(30),
             speed: Rate { num: 1, den: 1 },
             effects: Effects::neutral(Frame(30)),
-        },
+        }],
         kind: TrackKind::Video,
     });
     s.save("new.json".into());
@@ -622,3 +622,4 @@ mod export_resolution;
 mod missing_search;
 mod relink;
 mod seek;
+mod selection;

@@ -3,7 +3,13 @@ use super::{
     dialogs::{AMBER, PANEL, TEAL, primary, section, studio_controls},
     egui,
 };
-use crate::timeline::{Edit, Effects, Frame, Interpolation, Keyframe, Property, Rate};
+use crate::{
+    render::timeline::scale_fits,
+    timeline::{
+        Clip, Edit, Effects, Frame, Interpolation, Keyframe, Property, Rate, TrackKind,
+        profile_from_source,
+    },
+};
 #[derive(Default)]
 pub(super) struct InspectorState {
     target: String,
@@ -70,17 +76,93 @@ impl InspectorState {
     }
 }
 
+const SCALE_UNIT: u64 = 10_000;
+const MAX_ZOOM: u64 = 400;
 const PROPERTIES: [(Property, &str, f64, f64, f64); 9] = [
     (Property::Opacity, "Opacity %", 10000.0, 0.0, 100.0),
     (Property::Volume, "Volume dB", 1000.0, -96.0, 24.0),
     (Property::PositionX, "Position X px", 1.0, -16384.0, 16384.0),
     (Property::PositionY, "Position Y px", 1.0, -16384.0, 16384.0),
-    (Property::Scale, "Scale %", 10000.0, 1.0, 400.0),
+    (
+        Property::Scale,
+        "Scale %",
+        SCALE_UNIT as f64,
+        1.0,
+        MAX_ZOOM as f64,
+    ),
     (Property::Rotation, "Rotation °", 1000.0, -360.0, 360.0),
     (Property::Brightness, "Brightness %", 10000.0, -100.0, 100.0),
     (Property::Contrast, "Contrast %", 10000.0, 0.0, 400.0),
     (Property::Saturation, "Saturation %", 10000.0, 0.0, 400.0),
 ];
+
+// Keep the slider usable at both project and native export sizes. A rotated
+// layer also needs space for the diagonal of its bounding rectangle.
+fn zoom_limit(effects: &Effects, width: u32, height: u32) -> u64 {
+    let (mut low, mut high) = (100, MAX_ZOOM);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if scale_fits(width, height, mid * SCALE_UNIT, &effects.rotation) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+fn zoom_control(ui: &mut egui::Ui, effects: &mut Effects, limit: u64) -> bool {
+    section(ui, "ZOOM");
+    // A drag should enqueue one preview and one history item on release. The
+    // enclosing ID ties its draft to this clip and this document revision.
+    let id = ui.id().with("zoom-draft");
+    let draft = ui.data_mut(|d| d.remove_temp::<f64>(id));
+    let mut percent = draft.unwrap_or(effects.scale.value as f64 / SCALE_UNIT as f64);
+    let slider = ui
+        .add(
+            egui::Slider::new(&mut percent, 1.0..=limit as f64)
+                .clamping(egui::SliderClamping::Edits)
+                .update_while_editing(false)
+                .max_decimals(2)
+                .suffix("%")
+                .text("Zoom"),
+        )
+        .on_hover_text("Release to apply. Adjust Position X and Y in Properties to reframe.");
+    let mut apply = slider.changed() || slider.drag_stopped() && draft.is_some();
+    if slider.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, percent));
+        apply = false;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for preset in [125, 150, 200] {
+            if preset <= limit
+                && ui
+                    .selectable_label(percent == preset as f64, format!("{preset}%"))
+                    .clicked()
+            {
+                percent = preset as f64;
+                apply = true;
+            }
+        }
+        if ui
+            .button("Reset zoom")
+            .on_hover_text("Set the base scale to 100% and keep all keyframes.")
+            .clicked()
+        {
+            percent = 100.0;
+            apply = true;
+        }
+    });
+    if !effects.scale.keys.is_empty() {
+        ui.small("Zoom sets the base value. Scale keyframes take over from the first key.");
+    }
+    let scale = (percent * SCALE_UNIT as f64).round() as i32;
+    if ui.is_enabled() && apply && scale != effects.scale.value {
+        effects.scale.value = scale;
+        return true;
+    }
+    false
+}
 fn scalar_control(ui: &mut egui::Ui, effects: &mut Effects, index: usize) -> bool {
     let (p, label, unit, min, max) = PROPERTIES[index];
     let scalar = effects.scalar_mut(p);
@@ -101,6 +183,34 @@ fn scalar_control(ui: &mut egui::Ui, effects: &mut Effects, index: usize) -> boo
     changed
 }
 impl DesktopApp {
+    fn zoom_filter(&self, ui: &mut egui::Ui, clip: &Clip, effects: &mut Effects) -> bool {
+        let project = &self.studio.project;
+        let Some(track) = self
+            .studio
+            .selected
+            .as_ref()
+            .and_then(|s| project.track(&s.track))
+        else {
+            return false;
+        };
+        let Some(asset) = project.assets.get(&clip.asset_id) else {
+            return false;
+        };
+        if track.kind != TrackKind::Video || asset.video.is_none() {
+            return false;
+        }
+        let p = &project.profile;
+        let mut limit = zoom_limit(effects, p.width, p.height);
+        if let Ok(video) = profile_from_source(asset, p) {
+            limit = limit.min(zoom_limit(effects, video.width, video.height));
+        }
+        ui.push_id((&clip.id, self.studio.gesture_stamp()), |ui| {
+            ui.add_enabled_ui(effects.enabled, |ui| zoom_control(ui, effects, limit))
+                .inner
+        })
+        .inner
+    }
+
     pub(super) fn inspector_ui(&mut self, ui: &mut egui::Ui) {
         ui.painter().rect_filled(ui.max_rect(), 0, PANEL);
         studio_controls(ui);
@@ -139,6 +249,18 @@ impl DesktopApp {
                 return;
             }
             if self.transition_inspector(ui) || self.subtitle_inspector(ui) { return; }
+            let count = self.studio.selection_count();
+            if count > 1 {
+                ui.colored_label(TEAL, format!("{count} clips selected"));
+                ui.label("Ctrl+click to add or remove clips. Shift+click to select a range on this track.");
+                ui.label("Copy with Ctrl+C, then move the playhead and press Ctrl+V to insert the clips together in timeline order.");
+                if self.studio.can_cut() {
+                    ui.label("Delete or Ctrl+X closes the gaps on this track.");
+                    ui.label("Drag any selected clip to move the group. Drop at the start to insert it before other clips.");
+                }
+                ui.colored_label(MUTED, "Click a single clip to trim or edit it.");
+                return;
+            }
             let Some(clip)=self.studio.selected_clip().cloned() else {section(ui,"NO SELECTION");ui.colored_label(MUTED,"Select a timeline clip to inspect its properties, filters and keyframes.");return;};
             self.inspector.sync_speed(&clip.id, clip.speed);
             ui.add(egui::Label::new(egui::RichText::new(&clip.id).strong().color(TEAL)).truncate()).on_hover_text(&clip.id);
@@ -168,6 +290,7 @@ impl DesktopApp {
                     }
                     InspectorTab::Filters=>{
                         let mut effects=clip.effects.clone();let mut changed=ui.checkbox(&mut effects.enabled,"Enable clip effects").changed();
+                        changed |= self.zoom_filter(ui, &clip, &mut effects);
                         section(ui,"COLOR");egui::Grid::new("color-properties").num_columns(3).show(ui,|ui| {for i in 6..9 {changed|=scalar_control(ui,&mut effects,i);}});
                         changed|=ui.checkbox(&mut effects.grayscale,"Grayscale").changed();changed|=ui.checkbox(&mut effects.sepia,"Sepia").changed();
                         section(ui,"DETAIL");changed|=ui.add(egui::Slider::new(&mut effects.blur,0..=64).text("Blur px")).changed();
@@ -220,6 +343,15 @@ impl DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::{InspectorState, Rate};
+    #[test]
+    fn zoom_limit_matches_rotated_and_native_canvas_bounds() {
+        let mut e = super::Effects::neutral(super::Frame(60));
+        assert_eq!(super::zoom_limit(&e, 1280, 720), 400);
+        assert_eq!(super::zoom_limit(&e, 1438, 2160), 379);
+        assert_eq!(super::zoom_limit(&e, 3840, 2160), 213);
+        e.rotation.value = 45_000;
+        assert_eq!(super::zoom_limit(&e, 3840, 2160), 185);
+    }
     #[test]
     fn speed_draft_survives_redraw_but_tracks_history_and_selection() {
         let mut state = InspectorState::default();

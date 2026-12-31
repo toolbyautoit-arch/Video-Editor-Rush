@@ -32,7 +32,7 @@ pub enum ExportQuality {
     Standard,
     High,
     VisuallyLossless,
-    /// Only Matroska/FFV1/CPU supports a lossless rendered master.
+    /// FFV1 rendered master, or native 8-bit 4:2:0 video on H.264 NVENC.
     Lossless,
     Quantizer(u8),
 }
@@ -96,11 +96,20 @@ impl ExportSettings {
                 ))
             };
         }
+        if self.source_lossless() {
+            return if (32..=512).contains(&self.audio_bitrate_kbps) {
+                Ok(())
+            } else {
+                Err(RenderError::Invalid(
+                    "AAC bitrate must be 32..=512 kbps".into(),
+                ))
+            };
+        }
         let maximum = if self.video_codec == V::Vp9 { 63 } else { 51 };
         let minimum = u8::from(self.backend != B::Cpu);
-        let quantizer = self
-            .quality_value()
-            .ok_or_else(|| RenderError::Invalid("Lossless requires Matroska/FFV1/CPU".into()))?;
+        let quantizer = self.quality_value().ok_or_else(|| {
+            RenderError::Invalid("Lossless requires H.264 NVENC or Matroska/FFV1/CPU".into())
+        })?;
         if !(minimum..=maximum).contains(&quantizer)
             || !(32..=512).contains(&self.audio_bitrate_kbps)
         {
@@ -114,6 +123,11 @@ impl ExportSettings {
             )));
         }
         Ok(())
+    }
+    pub fn source_lossless(&self) -> bool {
+        self.video_codec == VideoCodec::H264
+            && self.backend == EncodingBackend::Nvenc
+            && self.quality == ExportQuality::Lossless
     }
     /// Exact selected encoder. Invalid combinations are rejected by `validate`;
     /// an empty name for an unsupported pair is never an automatic CPU fallback.
@@ -155,6 +169,13 @@ impl ExportSettings {
     }
     /// Video-only output arguments, also used by runtime initialization probes.
     pub fn video_args(&self) -> Result<Vec<OsString>, RenderError> {
+        self.video_args_for_input(false)
+    }
+
+    pub(super) fn video_args_for_input(
+        &self,
+        cuda_frames: bool,
+    ) -> Result<Vec<OsString>, RenderError> {
         use {EncodingBackend as B, VideoCodec as V};
         self.validate()?;
         let mut args: Vec<OsString> = ["-c:v", self.encoder_name(), "-threads", "2"]
@@ -170,11 +191,10 @@ impl ExportSettings {
             ]);
             return Ok(args);
         }
-        let q = self
-            .quality_value()
-            .expect("validated lossy quality")
-            .to_string();
-        let pixel = if matches!(self.backend, B::Qsv | B::Amf) {
+        let q = self.quality_value().unwrap_or(0).to_string();
+        let pixel = if cuda_frames && self.backend == B::Nvenc {
+            "cuda"
+        } else if matches!(self.backend, B::Qsv | B::Amf) {
             "nv12"
         } else {
             "yuv420p"
@@ -206,7 +226,12 @@ impl ExportSettings {
                 "-preset".into(),
                 "p5".into(),
                 "-tune".into(),
-                "hq".into(),
+                if self.source_lossless() {
+                    "lossless"
+                } else {
+                    "hq"
+                }
+                .into(),
                 "-rc".into(),
                 "constqp".into(),
                 "-qp".into(),

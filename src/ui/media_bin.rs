@@ -189,8 +189,13 @@ impl DesktopApp {
                     if response.double_clicked() && self.source_controls_enabled(ui.ctx()) {
                         self.studio.append(id.clone());
                     }
+                    let audio_hint = if asset.video.is_some() && asset.audio.is_some() {
+                        "\nDrag to an audio track to use just the sound."
+                    } else {
+                        ""
+                    };
                     response.on_hover_text(format!(
-                        "{}\nDouble-click to append; drag to timeline to place.",
+                        "{}\nDouble-click to append or drag to the timeline.{audio_hint}",
                         asset.path.display()
                     ));
                     let seconds = asset.duration.0 as f64 * asset.duration_rate.den as f64

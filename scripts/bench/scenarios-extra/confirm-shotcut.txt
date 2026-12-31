@@ -1,0 +1,4 @@
+# python -B scripts/bench/session.py shotcut --script scripts/bench/scenarios-extra/confirm-shotcut.txt --screenshot target/compare/confirm-shotcut.png
+# Fresh 20-cut session, 1920x1080. Check visible color bars above/below the marker: a blank or faded strip can decode as frame 0.
+# Ten 2 s plays from 1 s. Check setup records for fresh seeks; no click if already within tolerance.
+display.py --pid PID --display 547 378 966 --ruler 165 30.3 820 --seconds 17 --seeks 0 --plays 10 --play-seconds 2 --steps 0 --start 1 --timeout-ms 1250 --settle-ms 170 --delay 0 --out target/compare/confirm-shotcut.json

@@ -201,6 +201,30 @@ fn detach_audio_preserves_pcm_once_and_muting_detached_track_keeps_video() {
 }
 
 #[test]
+fn audio_drop_keeps_the_picture_and_plays_only_the_relocated_signal() {
+    use shotcut::timeline::{Edit, apply};
+    let f = Fixture::new();
+    let p = red_av_project(&f);
+    let original = pcm(&p, &f);
+    let dropped = apply(
+        &p,
+        Edit::DetachAudioToTrack {
+            track: "track-1".into(),
+            clips: vec![("clip-1".into(), "audio".into())],
+            destination: "track-2".into(),
+            start: Frame(0),
+        },
+    )
+    .unwrap();
+    let samples = pcm(&dropped, &f);
+    let frame = 1600 * 2;
+    assert_eq!(&samples[..10 * frame], &original[5 * frame..]);
+    assert!(samples[10 * frame..].iter().all(|&v| v == 0.0));
+    assert!(pixel(&dropped, &f, 2, 32, 24)[0] < 10);
+    assert!(pixel(&dropped, &f, 12, 32, 24)[0] > 245);
+}
+
+#[test]
 fn crossfade_respects_clip_audio_mute_even_when_effects_are_disabled() {
     use shotcut::timeline::{Edit, Transition, TransitionKind, apply};
     let f = Fixture::new();

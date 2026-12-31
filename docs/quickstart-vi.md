@@ -1,5 +1,14 @@
 # Bắt đầu nhanh: Shotcut Rust trên Windows
 
+## Rush v0.2.8
+
+1. Chọn clip, bật **Ripple** nếu muốn các clip sau dịch theo, rồi bấm **Properties → 2x**. Xem nhãn **PROXY** để biết khi nào ảnh tĩnh được thu nhỏ cho màn hình xem trước.
+2. Vào **Filters → Zoom** và chọn mức phóng. Kéo thanh trượt rồi thả để ghi một lần chỉnh. Chọn **Reset zoom** để trở về 100%. Các keyframe Scale vẫn có hiệu lực từ mốc đầu tiên.
+3. Kéo video từ Media xuống A1 để lấy riêng âm thanh. Để tách tiếng của clip trên timeline, kéo từ thân clip xuống A1. Hình giữ nguyên, tiếng gốc tắt và tiếng tách ra nằm ở nơi bạn thả. Kéo thẳng xuống để giữ đồng bộ. Rãnh cần mở khóa và đủ chỗ trống. Có thể chọn nhiều clip cùng rãnh và hoàn tác một lần bằng **Ctrl+Z**.
+4. Mở **Export** và kiểm tra kích thước nguồn. Chọn **H.264 / MP4 → NVIDIA NVENC**. Ứng dụng kiểm tra GPU khi khởi động. Nếu vừa đổi driver, dùng **Refresh encoders**. Chế độ **Source lossless** giữ nguyên điểm ảnh các khung được chọn ở tốc độ nguyên, với video tương thích cùng FPS, không có khoảng trống hay hiệu ứng hình. Zoom thay đổi điểm ảnh nên cần dùng chế độ khác như **High** hoặc **Visually lossless**, cả hai đều có hao hụt.
+
+Xem [kết quả đo thực tế](benchmarks/2026-12-31-speed.md). Các mục bên dưới lưu hướng dẫn và kết quả của bản trước.
+
 ## CURRENT — menu track và kích thước export (2026-12-13)
 
 Xem [kiểm chứng track/resolution](track-resolution-verification.md). **Windows release `3d7b9f4`: 32/32 tests.** `start-shotcut-release.vbs`; không dùng release/hash/PID editor-upgrade cũ để chứng nhận wave này. Các nhãn “hiện tại” và bằng chứng editor-upgrade bên dưới là **HISTORY**, không phải HEAD/artifact hiện tại. **18 nhóm full parity vẫn OPEN**.
@@ -85,8 +94,9 @@ Chọn track đích trên timeline, nhấp đúp nguồn trong **Media bin**, ho
 
 ## 5. Cắt, sắp xếp và chỉnh nhẹ
 
-- Chọn clip, đặt playhead bên trong clip rồi bấm **Split** hoặc S. Kéo thân clip để di chuyển, kéo mép trái/phải để trim.
-- **Lift** / Delete bỏ clip nhưng giữ khoảng trống. **Timeline > Ripple delete selected** kéo phần sau trên cùng track vào. Dùng **Undo / Redo**, Ctrl+Z / Ctrl+Y.
+- Muốn bỏ một đoạn ở giữa, đặt đầu phát ở đầu đoạn và nhấn **S** để tách clip. Chọn phần bên phải, đưa đầu phát đến cuối đoạn rồi nhấn **S** lần nữa. Chọn đoạn vừa tách ở giữa và nhấn **Delete**. Các clip phía sau trên cùng rãnh sẽ tự dịch lên để khép chỗ vừa xóa. Các khoảng trống có sẵn, rãnh khác, phụ đề và mốc đánh dấu vẫn được giữ nguyên.
+- **X**, **Shift+Delete** và **Ctrl+X** cũng tự khép chỗ vừa xóa. **Ctrl+X** lưu các clip vào bộ nhớ tạm để dán bằng **Ctrl+V**. Muốn giữ lại chỗ trống, hãy chọn một clip và bấm **Lift**. Kéo mép trái hoặc phải của một clip để chỉnh điểm đầu hoặc cuối.
+- Giữ **Ctrl** và nhấp để chọn thêm từng clip hoặc **Shift** và nhấp để chọn một dải trên cùng rãnh. Thả phím rồi kéo bất kỳ clip nào trong nhóm. Khi kéo về đầu dòng thời gian, clip đầu tiên dừng ở khung hình 0 và các clip trong nhóm giữ khoảng cách tương đối. Nếu vị trí đầu đã có clip chắn chỗ, Rush dịch các clip khác trên rãnh đích để chèn nhóm vào. Một lần **Ctrl+Z** hoàn tác cả thao tác. Dùng **Ctrl+Y** để làm lại.
 - Trong **Inspector > Properties**, chỉnh **Volume dB** (0 dB là gốc) hoặc **Opacity %**. **Filters** có **Grayscale**, Sepia và các hiệu ứng giới hạn; **Enable clip effects** bật/tắt hiệu ứng. Các thay đổi này không có nút Apply chung; riêng **Speed x** cần **Apply speed**.
 - Dùng transport dưới preview để phát/dừng và tua trên timeline. **Tua (seek) luôn dừng phát**; bấm **Play** hoặc **Space** để phát tiếp, không tự resume. Preview cần FFmpeg; đồng hồ mức âm không tự chứng minh loa phát tiếng hay A/V đồng bộ.
 - **Follow playhead** mặc định bật: timeline cuộn **ngang theo trang** khi playhead gần mép, không đổi zoom hay vị trí dọc. **Center** hoặc **F** (không modifier, khi không nhập text/hộp thoại/gesture) đưa playhead về giữa viewport mà không đổi thời gian hay trạng thái phát.

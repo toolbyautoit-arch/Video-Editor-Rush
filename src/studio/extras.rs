@@ -14,7 +14,7 @@ impl Studio {
         self.project.transitions.iter().find(|t| &t.id == id)
     }
     pub fn select_transition(&mut self, id: &str) {
-        self.selected = None;
+        self.select(None);
         self.extra = self
             .project
             .transitions
@@ -34,7 +34,7 @@ impl Studio {
         Some((t, t.cues.iter().find(|c| &c.id == cue)?))
     }
     pub fn select_subtitle(&mut self, track: &str, cue: &str) {
-        self.selected = None;
+        self.select(None);
         self.extra = self
             .project
             .subtitle_tracks
@@ -60,6 +60,9 @@ impl Studio {
     }
     pub fn add_crossfade(&mut self, duration: Frame) {
         let pair = (|| {
+            if self.selection_count() != 1 {
+                return None;
+            }
             let selection = self.selected.as_ref()?;
             let track = self.project.track(&selection.track)?;
             let mut clips: Vec<_> = track.clips.iter().collect();

@@ -46,8 +46,7 @@ impl Studio {
         self.edit(Edit::AddTrack { track, index });
         if self.revision != before {
             self.selected_track = id;
-            self.selected = None;
-            self.extra = None;
+            self.select(None);
         }
     }
 
@@ -63,7 +62,7 @@ impl Studio {
     pub fn can_detach_audio(&self) -> bool {
         !self.saving
             && self
-                .selected_clip()
+                .single_selected_clip()
                 .is_some_and(|c| self.project.can_detach_audio(&c.id))
     }
 
@@ -84,6 +83,42 @@ impl Studio {
         if self.revision != before {
             self.selected_track = track.clone();
             self.select(Some(Selection { track, clip: audio }));
+        }
+    }
+
+    /// A timeline drag detaches into the requested row, in one history entry.
+    pub(crate) fn detach_audio_to_track(
+        &mut self,
+        track: String,
+        clips: Vec<String>,
+        destination: String,
+        start: Frame,
+    ) {
+        if self.saving || clips.is_empty() {
+            self.status = "Error: select unlocked video with attached audio before dragging".into();
+            return;
+        }
+        self.remember_ids();
+        let pairs: Vec<_> = clips
+            .into_iter()
+            .map(|clip| (clip, self.allocate_reserved("clip")))
+            .collect();
+        let primary = pairs[0].1.clone();
+        let others = pairs.iter().skip(1).map(|(_, id)| id.clone()).collect();
+        let before = self.revision;
+        self.edit(Edit::DetachAudioToTrack {
+            track,
+            clips: pairs,
+            destination: destination.clone(),
+            start,
+        });
+        if self.revision != before {
+            self.select(Some(Selection {
+                track: destination,
+                clip: primary,
+            }));
+            self.additional_clips = others;
+            self.status = "Audio detached. Video stays in place with its audio muted.".into();
         }
     }
 }

@@ -209,3 +209,59 @@ fn eligibility_and_apply_observe_project_wide_track_and_clip_limits() {
     p.tracks[1].clips.pop();
     assert!(p.can_detach_audio("source"));
 }
+
+#[test]
+fn audio_drop_uses_an_existing_track_at_the_track_limit_and_rejects_invalid_groups() {
+    let request = |clips: &[(&str, &str)], destination: &str, start| Edit::DetachAudioToTrack {
+        track: "track-1".into(),
+        clips: clips
+            .iter()
+            .map(|&(id, audio)| (id.into(), audio.into()))
+            .collect(),
+        destination: destination.into(),
+        start: Frame(start),
+    };
+    let mut p = project();
+    for i in 2..128 {
+        p.tracks
+            .push(Track::new(format!("extra-{i}"), "Extra", TrackKind::Video));
+    }
+    let group = [("next", "b"), ("source", "a")];
+    assert!(!p.can_detach_audio("source"));
+    let q = apply(&p, request(&group, "track-2", 5)).unwrap();
+    assert_eq!(q.tracks.len(), p.tracks.len());
+    assert_eq!(q.find_clip("a").unwrap().1.start, Frame(5));
+    assert_eq!(q.find_clip("b").unwrap().1.start, Frame(25));
+    for edit in [
+        request(&[], "track-2", 0),
+        request(&[("source", "a"), ("source", "b")], "track-2", 0),
+        request(&[("source", "a"), ("next", "a")], "track-2", 0),
+        request(&[("source", "a"), ("missing", "b")], "track-2", 0),
+        request(&[("source", "track-1")], "track-2", 0),
+        request(&group, "track-1", 0),
+        request(&group, "track-2", -1),
+        request(&group, "track-2", i64::MAX),
+    ] {
+        assert!(apply(&p, edit).is_err());
+    }
+    p.tracks[0].locked = true;
+    assert!(apply(&p, request(&group, "track-2", 0)).is_err());
+    p.tracks[0].locked = false;
+    p.tracks[0].clips[1].effects.audio_muted = true;
+    assert!(apply(&p, request(&group, "track-2", 0)).is_err());
+    p.tracks[0].clips[1].effects.audio_muted = false;
+    let edge = apply(
+        &p,
+        Edit::AddTransition {
+            transition: Transition {
+                id: "fade".into(),
+                left_clip: "source".into(),
+                right_clip: "next".into(),
+                duration: Frame(5),
+                kind: TransitionKind::Crossfade,
+            },
+        },
+    )
+    .unwrap();
+    assert!(apply(&edge, request(&group, "track-2", 0)).is_err());
+}

@@ -314,6 +314,7 @@ fn drain_progress(
         cancel,
         events,
     )
+    .map(|_| ())
 }
 
 fn drain_progress_at_rate(
@@ -322,21 +323,30 @@ fn drain_progress_at_rate(
     rate: crate::domain::Rate,
     cancel: CancelToken,
     events: Sender<ExportEvent>,
-) -> io::Result<()> {
+) -> io::Result<Option<u64>> {
     let mut buffer = [0u8; 4096];
     let mut line = Vec::with_capacity(256);
     let mut oversized = false;
     let mut last = -1.0f32;
+    let mut frames = None;
+    let mut final_count = None;
     loop {
         let count = pipe.read(&mut buffer)?;
         if count == 0 {
-            return Ok(());
+            return Ok(final_count);
         }
         for byte in &buffer[..count] {
             if *byte == b'\n' {
+                let record = String::from_utf8_lossy(&line);
+                if !oversized {
+                    if let Some(value) = record.trim().strip_prefix("frame=") {
+                        frames = value.trim().parse().ok();
+                    } else if record.trim() == "progress=end" {
+                        final_count = frames;
+                    }
+                }
                 if !oversized
-                    && let Some(progress) =
-                        parse_progress_at_rate(&String::from_utf8_lossy(&line), total, rate)
+                    && let Some(progress) = parse_progress_at_rate(&record, total, rate)
                     && progress > last
                     && !cancel.is_cancelled()
                 {
@@ -442,8 +452,47 @@ fn run_streaming_at_rate(
             String::from_utf8_lossy(&stderr)
         )));
     }
-    stdout??;
+    // -frames:v caps the output but FFmpeg can exit successfully even if a
+    // source ended early. Never publish a known-short video as complete.
+    if let Some(frames) = stdout??
+        && frames < total as u64
+    {
+        return Err(RenderError::Invalid(format!(
+            "FFmpeg produced only {frames} of {total} video frames"
+        )));
+    }
     Ok(())
+}
+
+pub(crate) struct PreparedExport {
+    pub primary: JobSpec,
+    /// Optional replacement arguments for a CUDA input failure. The selected
+    /// executable, video encoder, quality, audio settings and stage stay fixed.
+    pub software_decode: Option<Vec<OsString>>,
+}
+
+fn cuda_input_error(detail: &str) -> bool {
+    const INPUT_ERRORS: &[&str] = &[
+        "cuda_error_",
+        "scale_cuda",
+        "pad_cuda",
+        "overlay_cuda",
+        "parsed_hwupload_",
+        "format cuda",
+        "device type cuda",
+        "nvdec",
+        "cuvid",
+        "hwaccel",
+        "hardware frames",
+        "device creation failed",
+    ];
+    // FFmpeg can report that NVENC never received a frame after a decoder
+    // or filter failed. Ignore encoder diagnostics only on their own lines.
+    detail.to_ascii_lowercase().lines().any(|line| {
+        !line.contains("_nvenc @")
+            && !line.contains("error while opening encoder")
+            && INPUT_ERRORS.iter().any(|s| line.contains(s))
+    })
 }
 
 /// Shared safe publisher for already-validated immutable render plans. The builder
@@ -457,7 +506,7 @@ pub(crate) fn start_prepared_export<F>(
     build: F,
 ) -> Result<ExportHandle, RenderError>
 where
-    F: FnOnce(&Path) -> Result<JobSpec, RenderError> + Send + 'static,
+    F: FnOnce(&Path) -> Result<PreparedExport, RenderError> + Send + 'static,
 {
     let worker_cancel = cancel.clone();
     let (sender, events) = mpsc::channel();
@@ -495,7 +544,10 @@ where
                     }
                     check_cancel(&worker_cancel)?;
                     let stage = Stage::reserve(&parent)?;
-                    let job = build(&stage.0)?;
+                    let PreparedExport {
+                        primary: mut job,
+                        software_decode,
+                    } = build(&stage.0)?;
                     if job.executable.extension().is_some_and(|e| {
                         e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")
                     }) {
@@ -503,7 +555,23 @@ where
                             "batch executables are not supported".into(),
                         ));
                     }
-                    run_streaming_at_rate(&job, total, rate, &worker_cancel, &sender)?;
+                    let result = run_streaming_at_rate(&job, total, rate, &worker_cancel, &sender);
+                    match (result, software_decode) {
+                        (Err(RenderError::Invalid(detail)), Some(args))
+                            if cuda_input_error(&detail) =>
+                        {
+                            // The first child and both pipe readers have finished. A
+                            // cancelled or failed publication never enters this path.
+                            check_cancel(&worker_cancel)?;
+                            OpenOptions::new()
+                                .write(true)
+                                .truncate(true)
+                                .open(&stage.0)?;
+                            job.args = args;
+                            run_streaming_at_rate(&job, total, rate, &worker_cancel, &sender)?;
+                        }
+                        (result, _) => result?,
+                    }
                     publish_stage(&stage, &target, &worker_cancel)
                 })();
             let event = match result {
@@ -520,6 +588,31 @@ where
 mod tests {
     use super::*;
     use crate::domain::{AssetId, Clip, Frame, MediaAsset, MediaInfo, Project, Rate, VideoInfo};
+
+    #[test]
+    fn retry_only_cuda_input_failures() {
+        for detail in [
+            "[h264 @ 0x10] Failed setup for format cuda: hwaccel initialisation returned error.",
+            "[hevc @ 0x10] Failed loading nvcuvid.dll",
+            "[AVFilterGraph @ 0x10] No such filter: 'pad_cuda'",
+            "[AVFilterGraph @ 0x10] No such filter: 'overlay_cuda'",
+            "[Parsed_scale_cuda_5 @ 0x10] Failed to configure output pad",
+            "[Parsed_pad_cuda_0 @ 0x10] Failed to configure output pad\n\
+             [vost#0:0/h264_nvenc @ 0x20] [enc:h264_nvenc @ 0x30] Could not open encoder before EOF",
+            "Device creation failed: -12.",
+        ] {
+            assert!(cuda_input_error(detail), "{detail}");
+        }
+        for detail in [
+            "[h264_nvenc @ 0x10] Cannot load nvcuda.dll",
+            "[hevc_nvenc @ 0x10] CUDA_ERROR_OUT_OF_MEMORY",
+            "[h264_nvenc @ 0x10] CUDA_ERROR_OUT_OF_MEMORY\nError while opening encoder",
+            "Error opening input file D:/Videos/cuda-demo.mp4",
+            "Error writing trailer: No space left on device",
+        ] {
+            assert!(!cuda_input_error(detail), "{detail}");
+        }
+    }
 
     #[test]
     fn supplied_cancel_token_is_shared_with_handle_and_worker() {

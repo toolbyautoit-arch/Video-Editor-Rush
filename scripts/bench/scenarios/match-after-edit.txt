@@ -1,0 +1,4 @@
+# python -B scripts/bench/session.py after --project rush-single.json --script scripts/bench/scenarios/match-after-edit.txt --screenshot target/compare/final-after-edit.png
+# Fresh single-clip project, 1920x1080. Verify the click and split region before running.
+# 10 split/undo cycles at ~2.5 s. Check settled_pixels and undo restoration; ROI changes alone do not prove a correct edit.
+edit.py --pid PID --click 291 879 --x 279 --y 873 --width 24 --height 18 --exclude-x 289 4 --threshold 8 --cycles 10 --settle-ms 200 --timeout-ms 2000 --out target/compare/final-after-edit.json

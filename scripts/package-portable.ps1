@@ -21,7 +21,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $repo 'target'
 $release = Join-Path $target 'release'
 $dist = Join-Path $target 'dist'
-$name = 'Video-Editor-Rush-v0.2.0-windows-x64-portable.zip'
+$name = 'Video-Editor-Rush-v0.2.8-windows-x64-portable.zip'
 $zip = Join-Path $dist $name
 Assert-Directory $repo
 Assert-Directory $target

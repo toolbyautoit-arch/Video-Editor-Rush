@@ -72,6 +72,11 @@ pub(super) fn visual(e: &Effects) -> bool {
         || e.blur != 0
         || e.sharpen != 0
 }
+pub(crate) fn scale_fits(width: u32, height: u32, scale: u64, rotation: &Scalar) -> bool {
+    let w = (u64::from(width) * scale).div_ceil(1_000_000);
+    let h = (u64::from(height) * scale).div_ceil(1_000_000);
+    w <= 8192 && h <= 8192 && (w * w + h * h <= 8192 * 8192 || !nonneutral(rotation, 0))
+}
 pub(super) fn validate(e: &Effects, width: u32, height: u32) -> Result<(), RenderError> {
     if !e.enabled {
         return Ok(());
@@ -84,12 +89,7 @@ pub(super) fn validate(e: &Effects, width: u32, height: u32) -> Result<(), Rende
         .chain([e.scale.value])
         .max()
         .unwrap_or(1_000_000) as u64;
-    let w = (u64::from(width) * scale).div_ceil(1_000_000);
-    let h = (u64::from(height) * scale).div_ceil(1_000_000);
-    if w > 8192
-        || h > 8192
-        || w.saturating_mul(w) + h.saturating_mul(h) > 8192 * 8192 && nonneutral(&e.rotation, 0)
-    {
+    if !scale_fits(width, height, scale, &e.rotation) {
         return Err(RenderError::Invalid(
             "transformed layer exceeds 8192-pixel resource bound".into(),
         ));
@@ -168,6 +168,11 @@ pub(super) fn video_at(
         || e.blur > 0
         || e.sharpen > 0;
     if color {
+        // A second scale can otherwise negotiate a format without alpha on
+        // the split, making alphaextract fail when Zoom and Color are combined.
+        if nonneutral(&e.scale, 1_000_000) && !nonneutral(&e.rotation, 0) {
+            filters.push("format=rgba".into());
+        }
         parts.push(format!(
             "[{input}]{},split=2[c{index}][m{index}]",
             filters.join(",")

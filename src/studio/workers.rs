@@ -1,4 +1,8 @@
 use super::*;
+use std::time::{Duration, Instant};
+
+mod proxy;
+mod scrub;
 
 pub(super) enum Work {
     ExportChaptersAs {
@@ -165,7 +169,7 @@ pub(super) struct PreviewJob {
     pub generation: u64,
     pub revision: u64,
     pub request: u64,
-    pub project: Project,
+    pub project: Arc<Project>,
     pub base: PathBuf,
     pub tools: Toolchain,
     pub frame: Frame,
@@ -183,6 +187,48 @@ pub(super) struct PreviewSlot {
     pub active: Option<CancelToken>,
     pub completed: Option<PreviewReply>,
     pub stop: bool,
+    // Set and consumed under the same lock as `pending`. Standalone Studio
+    // clients and direct scrub jobs always default to full-resolution output.
+    pub monitor_proxy: bool,
+    pause_fill: bool,
+    shutdown: Option<(thread::Thread, Receiver<()>)>,
+}
+
+impl PreviewSlot {
+    // Let an already requested still finish. Cancel only speculative decoding
+    // behind it and keep completed pictures available for the next seek.
+    pub(super) fn pause_fill(&mut self) {
+        self.pause_fill = true;
+        if let Some((worker, _)) = &self.shutdown {
+            worker.unpark();
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, job: PreviewJob, monitor_proxy: bool) {
+        self.pending = Some(job);
+        self.monitor_proxy = monitor_proxy;
+        // Cached workers park without holding the mailbox alive. The normal
+        // Condvar notification handles the uncached worker instead.
+        if let Some((worker, _)) = &self.shutdown {
+            worker.unpark();
+        }
+    }
+}
+
+impl Drop for PreviewSlot {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.active {
+            cancel.cancel();
+        }
+        if let Some((worker, done)) = &self.shutdown
+            && worker.id() != thread::current().id()
+        {
+            // Only final owner teardown waits, never seek/poll/replacement. Don't
+            // let slow storage block application shutdown indefinitely.
+            worker.unpark();
+            let _ = done.recv_timeout(std::time::Duration::from_secs(1));
+        }
+    }
 }
 
 pub(super) fn import_key(path: &Path, base: &Path) -> PathBuf {
@@ -327,31 +373,79 @@ Work::Open(path)=>Done::Open((||{if obsolete(){return Err("obsolete open request
 }
 pub(super) fn start_preview() -> Arc<(Mutex<PreviewSlot>, Condvar)> {
     let slot = Arc::new((Mutex::new(PreviewSlot::default()), Condvar::new()));
-    let worker = slot.clone();
-    thread::Builder::new()
+    let mailbox = Arc::downgrade(&slot);
+    let (finished, done) = mpsc::sync_channel(1);
+    let handle = thread::Builder::new()
         .name("studio-scrub".into())
         .spawn(move || {
+            const PROXY_IDLE: Duration = Duration::from_secs(30);
+            let mut monitor: Option<(proxy::Proxy, scrub::CutCache, Instant)> = None;
+            let mut scrub = scrub::Scrub::default();
             loop {
-                let job = {
+                // Release both caches outside the UI lock. The monitor can outlive
+                // the short-lived exact decoder, including while it is building.
+                if monitor
+                    .as_ref()
+                    .is_some_and(|(_, _, last)| last.elapsed() >= PROXY_IDLE)
+                {
+                    monitor = None;
+                }
+                let timeout = if scrub.idle() {
+                    Some(Duration::from_millis(3))
+                } else {
+                    monitor
+                        .as_ref()
+                        .map(|(_, _, last)| PROXY_IDLE.saturating_sub(last.elapsed()))
+                };
+                let (job, use_proxy) = {
+                    let Some(worker) = mailbox.upgrade() else {
+                        break;
+                    };
                     let mut state = worker.0.lock().unwrap();
-                    while state.pending.is_none() && !state.stop {
-                        state = worker.1.wait(state).unwrap();
-                    }
                     if state.stop {
                         break;
                     }
-                    let job = state.pending.take().unwrap();
+                    if state.pending.is_none() && std::mem::take(&mut state.pause_fill) {
+                        // Decoder teardown may wait for a reader thread. Never
+                        // hold the UI mailbox while doing that work.
+                        drop(state);
+                        drop(worker);
+                        if let Some((proxy, _, _)) = &mut monitor {
+                            proxy.pause_fill();
+                        }
+                        scrub.pause_fill();
+                        continue;
+                    }
+                    let Some(job) = state.pending.take() else {
+                        if let Some(timeout) = timeout {
+                            // Final owner drop can wait for cleanup while we park.
+                            drop(state);
+                            drop(worker);
+                            thread::park_timeout(timeout);
+                        } else {
+                            drop(worker.1.wait(state).unwrap());
+                        }
+                        continue;
+                    };
                     state.active = Some(job.cancel.clone());
-                    job
+                    (job, state.monitor_proxy)
                 };
-                let result = if job.cancel.is_cancelled() {
-                    Err("preview cancelled".into())
+                // Give the requested monitor frame priority on this worker.
+                // A failed or slow proxy can still use the exact renderer.
+                let result = if use_proxy && !job.cancel.is_cancelled() {
+                    let now = Instant::now();
+                    let (proxy, cuts, last) = monitor.get_or_insert_with(|| {
+                        (proxy::Proxy::default(), scrub::CutCache::default(), now)
+                    });
+                    *last = now;
+                    proxy
+                        .preview_wait(&job)
+                        .map_or_else(|| scrub.monitor(&job, Some(cuts)), Ok)
                 } else {
-                    render::timeline::compile(&job.project, &job.base)
-                        .and_then(|p| {
-                            render::timeline::preview(&p, &job.tools, job.frame, &job.cancel)
-                        })
-                        .map_err(|e| e.to_string())
+                    scrub.preview(&job)
+                };
+                let Some(worker) = mailbox.upgrade() else {
+                    break;
                 };
                 let mut state = worker.0.lock().unwrap();
                 if !state.stop && !job.cancel.is_cancelled() {
@@ -364,7 +458,11 @@ pub(super) fn start_preview() -> Arc<(Mutex<PreviewSlot>, Condvar)> {
                 }
                 state.active = None;
             }
+            drop(monitor);
+            drop(scrub);
+            let _ = finished.send(());
         })
         .expect("start Studio scrub worker");
+    slot.0.lock().unwrap().shutdown = Some((handle.thread().clone(), done));
     slot
 }

@@ -1,0 +1,4 @@
+# python -B scripts/bench/session.py shotcut --project single.mlt --script scripts/bench/scenarios/match-shotcut-edit.txt --screenshot target/compare/final-shotcut-edit.png
+# Fresh single-clip project, 1920x1080. Verify the click and split region before running.
+# 10 split/undo cycles at ~2.5 s. Check settled_pixels and undo restoration; ROI changes alone do not prove a correct edit.
+edit.py --pid PID --click 241 820 --x 235 --y 898 --width 12 --height 22 --exclude-x 241 1 --threshold 8 --cycles 10 --settle-ms 200 --timeout-ms 2000 --out target/compare/final-shotcut-edit.json

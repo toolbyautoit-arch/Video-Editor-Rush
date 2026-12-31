@@ -1,0 +1,111 @@
+name: Publish Rush v0.2.8 portable
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-v028.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rush-release-v0.2.8
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: v0.2.8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate version
+        shell: pwsh
+        run: |
+          if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version\s*=\s*"0\.2\.8"\s*$') {
+            throw 'Expected Cargo package version 0.2.8'
+          }
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+
+      - name: Run focused tests
+        run: cargo test --release --locked --test detach_audio --test mlt_writer
+
+      - name: Build Windows binaries
+        run: cargo build --release --locked --bins
+
+      - name: Retrieve verified FFmpeg distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path target/previous -Force | Out-Null
+          gh release download v0.2.0 --pattern Video-Editor-Rush-v0.2.0-windows-x64-portable.zip --dir target/previous
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg package download failed' }
+          $zip = 'target/previous/Video-Editor-Rush-v0.2.0-windows-x64-portable.zip'
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '54c14d3a3d8ecf3894b2fcea78c36ddc8ca3e3c8cf12075f4515ecd535e71128') {
+            throw 'Previous portable package checksum differs'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath target/previous/extracted
+          $ff = 'target/previous/extracted/tools/ffmpeg/bin'
+          $expected = @{
+            'ffmpeg.exe' = '57c56e369d5b4873b4d93fc1a1d833cb7cd8bc9325c14b05c34ce60b22842d8a'
+            'ffprobe.exe' = 'afe05347caaabe479b3c4eae71992b6ec1e11c57266a1d665deb0f9fe9847208'
+          }
+          foreach ($name in $expected.Keys) {
+            if ((Get-FileHash -LiteralPath "$ff/$name" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected[$name]) {
+              throw "Bundled tool differs from the tested distribution ($name)"
+            }
+          }
+
+      - name: Package portable release
+        shell: pwsh
+        run: ./scripts/package-portable.ps1 -FFmpegRoot target/previous/extracted/tools/ffmpeg
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rush-v0.2.8-portable
+          path: target/dist/Video-Editor-Rush-v0.2.8-windows-x64-portable.zip*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Create draft release
+        shell: pwsh
+        run: |
+          $name = 'Video-Editor-Rush-v0.2.8-windows-x64-portable.zip'
+          gh release create $env:RELEASE_TAG "target/dist/$name" "target/dist/$name.sha256" --target $env:GITHUB_SHA --draft --title 'Video Editor Rush v0.2.8 - Windows x64 Portable' --notes-file .github/release-v0.2.8.md
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
+
+      - name: Verify uploaded assets and publish
+        shell: pwsh
+        run: |
+          $name = 'Video-Editor-Rush-v0.2.8-windows-x64-portable.zip'
+          gh release download $env:RELEASE_TAG --pattern "$name*" --dir target/uploaded-check
+          if ($LASTEXITCODE -ne 0) { throw 'Uploaded asset verification download failed' }
+          $actual = (Get-FileHash -LiteralPath "target/uploaded-check/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $built = (Get-FileHash -LiteralPath "target/dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $declared = ((Get-Content -LiteralPath "target/uploaded-check/$name.sha256" -Raw) -split '\s+')[0]
+          if ($actual -ne $built -or $actual -ne $declared) { throw 'Uploaded checksum verification failed' }
+          gh release edit $env:RELEASE_TAG --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+          "Published archive SHA256 $actual" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Remove superseded release
+        shell: pwsh
+        run: |
+          gh release delete v0.2.0 --yes
+          if ($LASTEXITCODE -ne 0) { throw 'Old release deletion failed' }

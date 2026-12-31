@@ -179,7 +179,7 @@ impl DesktopApp {
             self.studio.base_dir.join(name)
         };
         if kind == PathKind::Export {
-            self.export_ui.refresh();
+            self.export_ui.open();
             let candidates = export_source_candidates(&self.studio.project);
             let resolution = match candidates.as_slice() {
                 [] => Some(ExportResolution::Project),
@@ -270,7 +270,7 @@ Dialog::Markers(draft) => { keep = self.markers_modal(ui, draft); }
                     if *kind==PathKind::Import { ui.small("Outside media is copied into the workspace; existing files are never replaced. Copying and probing run in the background."); }
                     if *kind==PathKind::Export {
                         ui.separator();
-                        egui::ComboBox::from_label("Encoder").selected_text(match options.preset { ExportPreset::H264Mp4=>"H.264 · MP4",ExportPreset::HevcMp4=>"HEVC · MP4",ExportPreset::Vp9Webm=>"VP9 · WebM" }).show_ui(ui,|ui| {
+                        egui::ComboBox::from_label("Format").selected_text(match options.preset { ExportPreset::H264Mp4=>"H.264 · MP4",ExportPreset::HevcMp4=>"HEVC · MP4",ExportPreset::Vp9Webm=>"VP9 · WebM" }).show_ui(ui,|ui| {
                             if ui.selectable_label(matches!(options.preset,ExportPreset::H264Mp4),"H.264 · MP4").clicked(){options.preset=ExportPreset::H264Mp4;}
                             if ui.selectable_label(matches!(options.preset,ExportPreset::HevcMp4),"HEVC · MP4").clicked(){options.preset=ExportPreset::HevcMp4;}
                             if ui.selectable_label(matches!(options.preset,ExportPreset::Vp9Webm),"VP9 · WebM").clicked(){options.preset=ExportPreset::Vp9Webm;}
@@ -279,7 +279,9 @@ Dialog::Markers(draft) => { keep = self.markers_modal(ui, draft); }
                         ui.add(egui::Slider::new(&mut options.audio_bitrate_kbps,32..=512).text("Audio kb/s"));
                         let p=&self.studio.project.profile;
                         ui.label(format!("{} × {} · {}/{} fps · stereo 48 kHz",p.width,p.height,p.frame_rate.num,p.frame_rate.den));
-                        ui.small("Software encoding; unsupported codecs return an explicit job error.");
+                        let settings = ExportSettings::from(options.clone());
+                        ui.strong(format!("Selected video encoder: {}", super::export_settings::encoder_label(&settings)));
+                        ui.small("Video encoding and timeline filters run on the CPU with these presets.");
                     }
                     let error = kind.path_error(Path::new(path.as_str()));
                     if let Some(message) = error {
@@ -302,7 +304,10 @@ Dialog::Markers(draft) => { keep = self.markers_modal(ui, draft); }
                                 PathKind::Import=>{if self.studio.import_external(p){self.show_bin=true;self.bin_tab=super::BinTab::Media;self.search.clear();}},
                                 PathKind::Save=>{self.studio.save(p); if self.studio.saving {self.pending_save=after.take();}},
                                 PathKind::Mlt => { self.studio.export_mlt(p); },
-                                PathKind::Export=>{self.studio.export_options=options.clone();self.studio.export(p);self.show_jobs=true;},
+                                PathKind::Export=>{
+                                    self.studio.export_options=options.clone();
+                                    self.submit_video_export(p, options.clone().into(), ExportResolution::Project);
+                                },
                                 PathKind::Base=>self.studio.set_base_dir(p),
                             }
                             keep=false;
@@ -386,9 +391,12 @@ Dialog::Confirm(intent)=>{
                     ui.heading("Keyboard & capabilities");section(ui,"SHORTCUTS");
                     ui.label("Ctrl+N / O / I / S    New / Open / Import / Save as");
                     ui.label("Ctrl+Z / Y    Undo / Redo     Ctrl+X / C / V    Clip clipboard");
-                    ui.label("Space    Play / Pause     S    Split     Delete    Lift clip");
+                    ui.label("Ctrl+click toggles clips on one track. Shift+click selects a range.");
+                    ui.label("Paste inserts the selected clips together in timeline order, skipping gaps.");
+                    ui.label("Space    Play / Pause     S    Split     F    Center playhead");
                     ui.label("← / →    One frame     Home / End    First / Last frame");
-                    ui.label("F    Center playhead     X or Shift+Delete    Ripple delete media clip");
+                    ui.label("Delete, X or Shift+Delete    Ripple delete selected media on this track");
+                    ui.label("Ctrl+X also closes the gap. Use Lift on one clip to leave a gap.");
                     section(ui,"TIMELINE");ui.label("Follow playhead pages during playback; manual timeline scrolling suspends follow.");
                     ui.label("Drag a clip to move; drag its edges to trim. One release = one edit.");
                     ui.label("Snapping uses real clip edges, markers and the playhead. Gaps are preserved.");
@@ -406,9 +414,6 @@ egui::ScrollArea::vertical().id_salt("dialog-form").max_height((ctx.content_rect
 });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             keep = false;
-        }
-        if !keep && matches!(dialog, Dialog::ConfiguredExport { .. }) {
-            self.export_ui.close();
         }
         self.dialog = if replacement.is_some() {
             replacement

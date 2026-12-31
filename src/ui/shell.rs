@@ -5,7 +5,7 @@ use super::{
 use crate::{studio::AudioStatus, timeline::TrackKind};
 
 const RIPPLE_HINT: &str =
-    "Ripple delete media clip and close its same-track gap (X or Shift+Delete)";
+    "Delete selected clips and close the gaps on this track (Delete, X or Shift+Delete)";
 const DROP_HINT: &str = "Drop local media to import into Media (outside files are copied); drop one JSON project separately.";
 const TOOLS_HINT: &str = "FFmpeg/ffprobe unavailable: editing and project I/O remain available.";
 
@@ -174,29 +174,34 @@ impl DesktopApp {
                     self.studio.redo();
                 }
                 ui.separator();
+                let available =
+                    self.clip_actions_available() && !egui::DragAndDrop::has_any_payload(ctx);
                 if ui
-                    .add_enabled(self.selected_unlocked(), egui::Button::new("Cut    Ctrl+X"))
+                    .add_enabled(
+                        available && self.studio.can_cut(),
+                        egui::Button::new("Cut    Ctrl+X"),
+                    )
                     .clicked()
                 {
-                    self.studio.cut();
+                    self.cut_selected_clip();
                 }
                 if ui
                     .add_enabled(
-                        self.studio.selected.is_some(),
+                        available && self.studio.selected.is_some(),
                         egui::Button::new("Copy    Ctrl+C"),
                     )
                     .clicked()
                 {
-                    self.studio.copy();
+                    self.copy_selected_clip();
                 }
                 if ui
                     .add_enabled(
-                        self.studio.can_paste() && !self.studio.saving,
+                        available && self.studio.can_paste(),
                         egui::Button::new("Paste at playhead    Ctrl+V"),
                     )
                     .clicked()
                 {
-                    self.studio.paste();
+                    self.paste_clip();
                 }
             });
             ui.menu_button("View", |ui| {
@@ -244,21 +249,21 @@ impl DesktopApp {
                 }
                 if ui
                     .add_enabled(
-                        self.selected_unlocked(),
-                        egui::Button::new("Lift selected    Delete"),
-                    )
-                    .clicked()
-                {
-                    self.studio.delete_selected(false);
-                }
-                if ui
-                    .add_enabled(
-                        self.selected_unlocked() && self.studio.extra_selection().is_none(),
-                        egui::Button::new("Ripple delete selected    X or Shift+Delete"),
+                        self.can_ripple_delete(ctx),
+                        egui::Button::new("Ripple delete selected    Delete, X or Shift+Delete"),
                     )
                     .clicked()
                 {
                     self.studio.delete_selected(true);
+                }
+                if ui
+                    .add_enabled(
+                        self.selected_unlocked(),
+                        egui::Button::new("Lift selected and leave a gap"),
+                    )
+                    .clicked()
+                {
+                    self.studio.delete_selected(false);
                 }
             });
             ui.menu_button("Subtitles", |ui| self.subtitle_menu(ui));
@@ -331,22 +336,19 @@ impl DesktopApp {
                     self.studio.split_selected();
                 }
                 if ui
-                    .add_enabled(self.selected_unlocked(), egui::Button::new("Lift"))
-                    .on_hover_text("Lift selected clip, preserving the gap (Delete)")
+                    .add_enabled(self.can_ripple_delete(ctx), egui::Button::new("Delete"))
+                    .on_hover_text(RIPPLE_HINT)
                     .clicked()
                 {
-                    self.studio.delete_selected(false);
+                    self.studio.delete_selected(true);
                 }
                 if ui.available_width() > 350.0
                     && ui
-                        .add_enabled(
-                            self.selected_unlocked() && self.studio.extra_selection().is_none(),
-                            egui::Button::new("Ripple"),
-                        )
-                        .on_hover_text(RIPPLE_HINT)
+                        .add_enabled(self.selected_unlocked(), egui::Button::new("Lift"))
+                        .on_hover_text("Lift the selected clip and leave a gap")
                         .clicked()
                 {
-                    self.studio.delete_selected(true);
+                    self.studio.delete_selected(false);
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -422,6 +424,14 @@ impl DesktopApp {
                 {
                     self.show_jobs = !self.show_jobs;
                 }
+                if self.studio.exporting
+                    && let Some(job) = self.studio.jobs.last()
+                    && let Some(encoder) = self.export_ui.job_encoder(job.id)
+                {
+                    let progress = job.progress.clamp(0.0, 1.0) * 100.0;
+                    ui.colored_label(TEAL, format!("{progress:.0}% · {encoder}"))
+                        .on_hover_text(super::export_settings::ENCODING_HINT);
+                }
                 ui.separator();
                 let (audio, color) = match self.studio.audio_status() {
                     AudioStatus::Idle => ("Audio checked on playback", MUTED),
@@ -466,12 +476,15 @@ impl DesktopApp {
             if ui.small_button("Close").clicked() {
                 self.show_jobs = false;
             }
+            if !self.studio.jobs.is_empty() {
+                ui.small(super::export_settings::ENCODING_HINT);
+            }
         });
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.studio.jobs.is_empty() {
                 ui.label("No export jobs this session.");
             }
-            for job in &self.studio.jobs {
+            for job in self.studio.jobs.iter().rev() {
                 ui.horizontal(|ui| {
                     ui.label(format!("#{} · {:?}", job.id, job.state));
                     ui.add(
@@ -479,6 +492,9 @@ impl DesktopApp {
                             .desired_width(120.0)
                             .show_percentage(),
                     );
+                    if let Some(encoder) = self.export_ui.job_encoder(job.id) {
+                        ui.strong(format!("Video: {encoder}"));
+                    }
                     ui.add(egui::Label::new(job.destination.display().to_string()).truncate());
                 });
                 if !job.message.is_empty() {

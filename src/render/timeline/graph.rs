@@ -127,6 +127,14 @@ pub(super) fn mapped_video(
             / i128::from(clip.out_frame.den),
     )?;
     let first_source = clip.in_frame.num / i64::from(clip.in_frame.den);
+    // On an integer grid, decimation starts at the trimmed in-point. This
+    // works on opaque CUDA frames too and avoids a second FPS conversion.
+    if clip.speed.num > 1 && clip.integer_source_frame(0).is_some() {
+        return Ok(format!(
+            "[{index}:{stream}]setpts=PTS-STARTPTS,fps={fps},tpad=stop_mode=clone:stop={source_pad},trim=start_frame={first_source}:end_frame={source_pad},select='not(mod(n,{}))',settb={}/{},setpts=N[src{index}]",
+            clip.speed.num, rate.den, rate.num
+        ));
+    }
     let clock = source_clock(clip.in_frame, clip.speed);
     Ok(format!(
         "[{index}:{stream}]setpts=PTS-STARTPTS,fps={fps},tpad=stop_mode=clone:stop={source_pad},trim=start_frame={first_source}:end_frame={source_pad},settb={}/{},setpts='{clock}',fps={fps}:start_time=0:round=up,tpad=stop_mode=clone:stop={duration},trim=end_frame={duration},settb={}/{},setpts=N[src{index}]",
@@ -134,7 +142,7 @@ pub(super) fn mapped_video(
     ))
 }
 /// Trim only after mixing so tempo, effect and transition clocks see the entire prefix.
-fn audio_graph(
+pub(super) fn audio_graph(
     project: &Project,
     total_samples: i64,
     from: Frame,
@@ -223,12 +231,14 @@ fn audio_graph(
                 if start_samples > 0 {
                     f.push(format!("adelay={start_samples}S:all=1"));
                 }
+                // Several export cuts can read one unseeked audio stream. Each
+                // branch still needs a distinct label for its own sample range.
                 parts.push(format!(
-                    "[{index}:{}]{}[a{index}]",
+                    "[{index}:{}]{}[a{slot}]",
                     a.stream_index,
                     f.join(",")
                 ));
-                audios.push(format!("[a{index}]"));
+                audios.push(format!("[a{slot}]"));
             }
         }
     }
@@ -396,6 +406,12 @@ pub(super) fn compile(project: &Project, base: &Path) -> Result<TimelineRenderPl
     if graph.len() > 1_000_000 {
         return Err(invalid("filtergraph exceeds 1MB resource bound"));
     }
+    // Reserve the same plan-owned files for oversized media-only graphs. Both
+    // stream_job and export consume this decision, including audio-only jobs.
+    let resources = match resources {
+        Some(existing) => Some(existing),
+        None => RenderResources::for_media_graph(&root, &graph, &inputs)?.map(std::sync::Arc::new),
+    };
     let graph_files = resources
         .as_ref()
         .map(|r| -> Result<_, RenderError> { Ok([r.write("graph", &graph)?]) })
@@ -413,28 +429,50 @@ pub(super) fn compile(project: &Project, base: &Path) -> Result<TimelineRenderPl
 }
 pub(super) fn base_args(plan: &TimelineRenderPlan) -> Vec<OsString> {
     let mut a = common_args();
-    a.extend(plan.input_args());
+    for slot in 0..plan.inputs.len() {
+        // Output -threads affects the encoder only. Avoid a full decoder
+        // thread pool per clip, especially for overlapping layers.
+        a.extend([
+            "-threads:v".into(),
+            decoder_threads(plan.inputs.len()).into(),
+        ]);
+        plan.append_input(&mut a, slot, false);
+    }
     a
 }
-fn common_args() -> Vec<OsString> {
+pub(super) fn decoder_threads(inputs: usize) -> &'static str {
+    if inputs > 2 { "1" } else { "2" }
+}
+pub(super) fn common_args() -> Vec<OsString> {
+    filter_args("1")
+}
+fn filter_args(threads: &str) -> Vec<OsString> {
     [
         "-hide_banner",
         "-v",
         "error",
         "-nostdin",
         "-filter_complex_threads",
-        "1",
+        threads,
     ]
     .into_iter()
     .map(Into::into)
     .collect()
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum Stream {
+    Audio,
+    Video,
+    Preview,
+    Scrub,
+    GridScrub,
+}
+
 pub(super) fn stream_job(
     plan: &TimelineRenderPlan,
     tools: &Toolchain,
     start: Frame,
-    video: bool,
-    one: bool,
+    stream: Stream,
 ) -> Result<JobSpec, RenderError> {
     if start.0 < 0 || start.0 >= plan.total_frames {
         return Err(invalid(format!(
@@ -442,41 +480,67 @@ pub(super) fn stream_job(
             start.0, plan.total_frames
         )));
     }
-    let mut a = common_args();
-    let count = plan.total_frames - start.0;
+    let video = stream != Stream::Audio;
+    let scrub = matches!(stream, Stream::Scrub | Stream::GridScrub);
+    let end = match stream {
+        Stream::Audio | Stream::Video => plan.total_frames,
+        Stream::Preview => start.0 + 1,
+        Stream::Scrub | Stream::GridScrub => super::window::scrub_end(plan, start.0),
+    };
+    let count = end - start.0;
     let windowed = video && super::window::eligible(plan);
+    let mut a = if windowed && stream == Stream::GridScrub {
+        filter_args("6")
+    } else {
+        common_args()
+    };
     let mut graph = if !video {
         let rate = plan.project.profile.frame_rate;
         let mut next = 0;
+        let mut streams = std::collections::HashMap::new();
+        let share = plan.inputs.len() > 1
+            && plan
+                .project
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .any(|c| c.speed.num > c.speed.den);
         audio_graph(
             &plan.project,
             samples(plan.total_frames, rate)?,
             start,
             |slot| {
-                plan.append_input(&mut a, slot);
+                // Retimed cuts still apply per-clip atempo and exact trim.
+                // Their audio inputs all start at zero and can share a decoder.
+                if share && !plan.stills[slot] {
+                    match streams.entry(&plan.inputs[slot]) {
+                        std::collections::hash_map::Entry::Occupied(e) => return *e.get(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(next);
+                        }
+                    }
+                }
+                plan.append_input(&mut a, slot, false);
                 let index = next;
                 next += 1;
                 index
             },
         )?
     } else if windowed {
-        super::window::build(
-            plan,
-            start.0,
-            if one { start.0 + 1 } else { plan.total_frames },
-            &mut a,
-        )?
+        super::window::build(plan, start.0, end, &mut a, stream)?
     } else {
-        a.extend(plan.input_args());
+        // Keep the full compositor for transitions and non-windowable effects.
+        for slot in 0..plan.inputs.len() {
+            plan.append_input(&mut a, slot, scrub);
+        }
         plan.filtergraph()
     };
     if windowed {
         graph.push_str(";[vout]setpts=PTS-STARTPTS[stream]");
     } else if video {
         graph.push_str(&format!(
-            ";[aout]anullsink;[vout]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[stream]",
-            start.0,
-            if one { start.0 + 1 } else { plan.total_frames }
+            ";[aout]anullsink;[vout]trim=start_frame={}:end_frame={end},setpts=PTS-STARTPTS[stream]",
+            start.0
         ));
     } else {
         let s = samples(start.0, plan.project.profile.frame_rate)?;
@@ -485,11 +549,11 @@ pub(super) fn stream_job(
         ));
     }
     let (option, value) = if let Some(resources) = &plan.resources {
+        // Never pair a cached graph with a different input seek strategy.
+        let key = (start.0, stream);
         (
             "-/filter_complex",
-            resources
-                .stream_graph((start.0, video, one), &graph)?
-                .into_os_string(),
+            resources.stream_graph(key, &graph)?.into_os_string(),
         )
     } else {
         ("-filter_complex", graph.into())
@@ -498,11 +562,7 @@ pub(super) fn stream_job(
     if video {
         a.extend([
             "-frames:v".into(),
-            if one {
-                "1".into()
-            } else {
-                count.to_string().into()
-            },
+            count.to_string().into(),
             "-threads".into(),
             "1".into(),
             "-pix_fmt".into(),
